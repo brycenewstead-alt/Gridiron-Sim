@@ -1,0 +1,1256 @@
+import sqlite3
+import random
+import os
+import json
+import sys
+
+try:
+    import tkinter as tk
+except ImportError:
+    print("Tkinter is not installed yet!")
+    print("In Pydroid 3: Menu (top-left) -> Pip -> Quick Install -> tkinter")
+    sys.exit(1)
+
+DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gridiron_gm.db")
+
+ROSTER_TEMPLATE = [
+    ("QB", 1), ("RB", 2), ("WR", 3), ("TE", 1), ("OL", 5),
+    ("DL", 4), ("LB", 3), ("DB", 4), ("K", 1)
+]
+MIN_POS = {"QB": 1, "RB": 2, "WR": 3, "TE": 1, "OL": 5, "DL": 4, "LB": 3, "DB": 4, "K": 1}
+MAX_ROSTER = 28
+
+FIRST_NAMES = [
+    "Marcus", "Jalen", "Caleb", "Liam", "Trey", "Darius", "Cooper", "Devon",
+    "Tyreek", "Noah", "Brock", "Micah", "Bryce", "Justin", "Xavier", "Cole",
+    "Malik", "Connor", "Damon", "Eli", "Gavin", "Hunter", "Isaiah", "Kyler"
+]
+LAST_NAMES = [
+    "Vance", "Mercer", "Thornton", "Hawkins", "Sterling", "Kowalski", "Brooks",
+    "Callahan", "Ramirez", "Jennings", "Whitaker", "Boone", "Diaz", "Fletcher",
+    "Bishop", "Cross", "Garrett", "Hayes", "Lawson", "Monroe", "Pryor", "Vega"
+]
+
+# Theme Colors
+BG = "#0b1120"
+CARD = "#1e293b"
+BORDER = "#334155"
+TEXT = "#e2e8f0"
+MUTED = "#94a3b8"
+ACCENT = "#38bdf8"
+BLUE = "#2563eb"
+GREEN = "#16a34a"
+AMBER = "#d97706"
+RED = "#dc2626"
+SLATE = "#334155"
+
+
+# ==============================================================================
+# 1. DATABASE & HELPERS
+# ==============================================================================
+def get_conn():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db(conn):
+    cur = conn.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS league_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        season INTEGER NOT NULL, week INTEGER NOT NULL,
+        phase TEXT NOT NULL, user_team_id INTEGER, live_game_json TEXT
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS teams (
+        team_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        city TEXT NOT NULL, name TEXT NOT NULL, abbr TEXT NOT NULL,
+        pass_tendency REAL DEFAULT 0.56
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS players (
+        player_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        team_id INTEGER, name TEXT NOT NULL, pos TEXT NOT NULL,
+        age INTEGER NOT NULL, draft_year INTEGER NOT NULL,
+        depth_order INTEGER DEFAULT 1, retired INTEGER DEFAULT 0, hof INTEGER DEFAULT 0,
+        speed INTEGER, awareness INTEGER, throw_power INTEGER, throw_accuracy INTEGER,
+        elusiveness INTEGER, route_running INTEGER, catching INTEGER,
+        run_block INTEGER, pass_block INTEGER, pass_rush INTEGER,
+        run_defense INTEGER, tackling INTEGER, coverage INTEGER,
+        kick_power INTEGER, kick_accuracy INTEGER
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS seasons (
+        season INTEGER PRIMARY KEY, champion_team_id INTEGER, mvp_player_id INTEGER
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS schedule (
+        sched_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        season INTEGER NOT NULL, week INTEGER NOT NULL,
+        home_team_id INTEGER, away_team_id INTEGER,
+        is_playoff INTEGER DEFAULT 0, round_name TEXT DEFAULT 'REG',
+        played INTEGER DEFAULT 0, game_id INTEGER
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS games (
+        game_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        season INTEGER NOT NULL, week INTEGER NOT NULL, is_playoff INTEGER DEFAULT 0,
+        home_team_id INTEGER, away_team_id INTEGER, home_score INTEGER, away_score INTEGER
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS player_game_stats (
+        stat_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        game_id INTEGER, season INTEGER, player_id INTEGER, team_id INTEGER,
+        pass_att INTEGER DEFAULT 0, pass_comp INTEGER DEFAULT 0,
+        pass_yds INTEGER DEFAULT 0, pass_td INTEGER DEFAULT 0, pass_int INTEGER DEFAULT 0,
+        sacks_taken INTEGER DEFAULT 0,
+        rush_att INTEGER DEFAULT 0, rush_yds INTEGER DEFAULT 0, rush_td INTEGER DEFAULT 0,
+        fumbles_lost INTEGER DEFAULT 0,
+        targets INTEGER DEFAULT 0, rec INTEGER DEFAULT 0, rec_yds INTEGER DEFAULT 0, rec_td INTEGER DEFAULT 0,
+        tackles INTEGER DEFAULT 0, sacks INTEGER DEFAULT 0, def_int INTEGER DEFAULT 0,
+        fg_made INTEGER DEFAULT 0, fg_att INTEGER DEFAULT 0,
+        xp_made INTEGER DEFAULT 0, xp_att INTEGER DEFAULT 0
+    )""")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS transactions (
+        tx_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        season INTEGER, week INTEGER, tx_type TEXT, player_id INTEGER, details TEXT
+    )""")
+    conn.commit()
+
+
+def r(low=60, high=90):
+    return random.randint(low, high)
+
+
+def create_player(cur, team_id, pos, age, draft_year, depth_order=1):
+    name = f"{random.choice(FIRST_NAMES)} {random.choice(LAST_NAMES)}"
+    stats = {
+        "speed": r(66, 95) if pos in ("WR", "RB", "DB") else r(50, 75),
+        "awareness": r(64, 93),
+        "throw_power": r(74, 96) if pos == "QB" else r(40, 55),
+        "throw_accuracy": r(72, 95) if pos == "QB" else r(40, 55),
+        "elusiveness": r(70, 94) if pos in ("RB", "WR") else r(45, 70),
+        "route_running": r(70, 94) if pos in ("WR", "TE") else r(45, 65),
+        "catching": r(70, 95) if pos in ("WR", "TE", "RB") else r(45, 65),
+        "run_block": r(70, 93) if pos in ("OL", "TE") else r(40, 60),
+        "pass_block": r(70, 93) if pos in ("OL",) else r(40, 60),
+        "pass_rush": r(70, 95) if pos in ("DL", "LB") else r(40, 55),
+        "run_defense": r(70, 93) if pos in ("DL", "LB") else r(50, 70),
+        "tackling": r(72, 94) if pos in ("LB", "DB", "DL") else r(40, 55),
+        "coverage": r(70, 95) if pos in ("DB", "LB") else r(40, 55),
+        "kick_power": r(80, 96) if pos == "K" else r(40, 50),
+        "kick_accuracy": r(78, 95) if pos == "K" else r(40, 50),
+    }
+    cur.execute("""
+        INSERT INTO players (
+            team_id, name, pos, age, draft_year, depth_order, retired, hof,
+            speed, awareness, throw_power, throw_accuracy,
+            elusiveness, route_running, catching, run_block, pass_block,
+            pass_rush, run_defense, tackling, coverage, kick_power, kick_accuracy
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (team_id, name, pos, age, draft_year, depth_order, *stats.values()))
+    return cur.lastrowid, name
+
+
+def calc_ovr(p):
+    pos = p["pos"]
+    if pos == "QB":
+        return int(p["throw_accuracy"] * 0.45 + p["throw_power"] * 0.30 + p["awareness"] * 0.25)
+    if pos == "RB":
+        return int(p["elusiveness"] * 0.45 + p["speed"] * 0.35 + p["catching"] * 0.20)
+    if pos in ("WR", "TE"):
+        return int(p["route_running"] * 0.4 + p["catching"] * 0.35 + p["speed"] * 0.25)
+    if pos == "OL":
+        return int(p["pass_block"] * 0.5 + p["run_block"] * 0.5)
+    if pos in ("DL", "LB"):
+        return int(p["pass_rush"] * 0.35 + p["run_defense"] * 0.35 + p["tackling"] * 0.30)
+    if pos == "DB":
+        return int(p["coverage"] * 0.5 + p["speed"] * 0.3 + p["tackling"] * 0.2)
+    return int(p["kick_power"] * 0.5 + p["kick_accuracy"] * 0.5)
+
+
+def trade_value(p):
+    ovr = calc_ovr(p)
+    age_mod = max(0.35, 1.35 - max(0, p["age"] - 22) * 0.08)
+    pos_mult = 1.35 if p["pos"] == "QB" else (1.15 if p["pos"] in ("WR", "DL", "DB") else 1.0)
+    return int(max(10, (ovr - 45) * 4 * age_mod * pos_mult))
+
+
+def calc_passer_rating(att, comp, yds, td, ints):
+    if att == 0:
+        return 0.0
+    a = max(0.0, min(2.375, ((comp / att) - 0.3) * 5))
+    b = max(0.0, min(2.375, ((yds / att) - 3) * 0.25))
+    c = max(0.0, min(2.375, (td / att) * 20))
+    d = max(0.0, min(2.375, 2.375 - ((ints / att) * 25)))
+    return ((a + b + c + d) / 6) * 100
+
+
+def fmt_yl(yl):
+    if yl == 50:
+        return "50"
+    return f"OWN {yl}" if yl < 50 else f"OPP {100 - yl}"
+
+
+def fmt_clk(sec):
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def sname(full_name):
+    parts = full_name.split()
+    return f"{parts[0][0]}. {parts[1]}"[:13] if len(parts) >= 2 else full_name[:13]
+
+
+# ==============================================================================
+# 2. SCHEDULE & LEAGUE LOGIC
+# ==============================================================================
+def generate_season_schedule(conn, season):
+    cur = conn.cursor()
+    teams = [row["team_id"] for row in cur.execute("SELECT team_id FROM teams ORDER BY team_id").fetchall()]
+    random.shuffle(teams)
+    n = len(teams)
+    ring = teams[:]
+    first_half = []
+    for w in range(1, n):
+        wg = []
+        for i in range(n // 2):
+            t1, t2 = ring[i], ring[n - 1 - i]
+            wg.append((t1, t2) if (w + i) % 2 == 0 else (t2, t1))
+        first_half.append((w, wg))
+        ring = [ring[0]] + [ring[-1]] + ring[1:-1]
+
+    for w, games in first_half:
+        for h, a in games:
+            cur.execute("INSERT INTO schedule (season, week, home_team_id, away_team_id) VALUES (?, ?, ?, ?)", (season, w, h, a))
+            cur.execute("INSERT INTO schedule (season, week, home_team_id, away_team_id) VALUES (?, ?, ?, ?)", (season, w + (n - 1), a, h))
+    conn.commit()
+
+
+def create_new_league(conn, user_tid):
+    cur = conn.cursor()
+    teams_data = [
+        ("Austin", "Outlaws", "AUS", 0.61),
+        ("Chicago", "Ironclads", "CHI", 0.51),
+        ("Seattle", "Storm", "SEA", 0.58),
+        ("Miami", "Sharks", "MIA", 0.62),
+        ("Denver", "Peaks", "DEN", 0.54),
+        ("Boston", "Minutemen", "BOS", 0.57),
+        ("Atlanta", "Phantoms", "ATL", 0.59),
+        ("Detroit", "Forgers", "DET", 0.50),
+    ]
+    for city, name, abbr, tend in teams_data:
+        cur.execute("INSERT INTO teams (city, name, abbr, pass_tendency) VALUES (?, ?, ?, ?)", (city, name, abbr, tend))
+        tid = cur.lastrowid
+        for pos, count in ROSTER_TEMPLATE:
+            for idx in range(count):
+                age = random.randint(21, 31)
+                pid, _ = create_player(cur, tid, pos, age, 2027 - (age - 21), depth_order=idx + 1)
+                cur.execute("INSERT INTO transactions (season, week, tx_type, player_id, details) VALUES (2027, 0, 'SIGNED', ?, ?)",
+                            (pid, f"Original roster ({abbr})"))
+    for pos, _ in ROSTER_TEMPLATE:
+        for _ in range(3):
+            age = random.randint(22, 30)
+            create_player(cur, None, pos, age, 2027 - (age - 21), depth_order=1)
+    conn.commit()
+    generate_season_schedule(conn, 2027)
+    cur.execute("INSERT INTO league_state (id, season, week, phase, user_team_id, live_game_json) VALUES (1, 2027, 1, 'REG_SEASON', ?, NULL)", (user_tid,))
+    conn.commit()
+
+
+# ==============================================================================
+# 3. PLAY-BY-PLAY SIMULATION ENGINE
+# ==============================================================================
+def load_team(conn, team_id):
+    cur = conn.cursor()
+    team = dict(cur.execute("SELECT * FROM teams WHERE team_id = ?", (team_id,)).fetchone())
+    players = [dict(row) for row in cur.execute(
+        "SELECT * FROM players WHERE team_id = ? AND retired = 0 ORDER BY depth_order ASC, player_id ASC",
+        (team_id,)
+    ).fetchall()]
+    team["players"] = players
+    team["by_pos"] = {}
+    for p in players:
+        team["by_pos"].setdefault(p["pos"], []).append(p)
+    return team
+
+
+def pick_pos(team, pos, idx=0):
+    arr = team["by_pos"].get(pos, [])
+    return arr[idx % len(arr)] if arr else team["players"][0]
+
+
+def avg_rating(players, attr):
+    return sum(p[attr] for p in players) / len(players) if players else 70
+
+
+def init_live_game(conn, sched_row):
+    home = load_team(conn, sched_row["home_team_id"])
+    away = load_team(conn, sched_row["away_team_id"])
+    stat_keys = [
+        "pass_att", "pass_comp", "pass_yds", "pass_td", "pass_int", "sacks_taken",
+        "rush_att", "rush_yds", "rush_td", "fumbles_lost",
+        "targets", "rec", "rec_yds", "rec_td",
+        "tackles", "sacks", "def_int",
+        "fg_made", "fg_att", "xp_made", "xp_att"
+    ]
+    gstats = {str(p["player_id"]): {k: 0 for k in stat_keys} for t in (away, home) for p in t["players"]}
+    first_recv = random.choice([0, 1])
+    start_yl = 25 if random.random() < 0.65 else random.randint(18, 34)
+    return {
+        "sched_id": sched_row["sched_id"], "season": sched_row["season"],
+        "week": sched_row["week"], "is_playoff": bool(sched_row["is_playoff"]),
+        "round_name": sched_row["round_name"],
+        "home_id": home["team_id"], "away_id": away["team_id"],
+        "scores": [0, 0], "quarter": 1, "clock": 900,
+        "poss": first_recv, "first_recv": first_recv,
+        "yl": start_yl, "down": 1, "to_go": 10, "finished": False,
+        "gstats": gstats,
+        "log": [f"Kickoff! {away['abbr'] if first_recv == 0 else home['abbr']} starts at OWN {start_yl}."],
+    }
+
+
+def cpu_pick_off_play(off, state):
+    down, to_go, yl, q, clk = state["down"], state["to_go"], state["yl"], state["quarter"], state["clock"]
+    diff = state["scores"][state["poss"]] - state["scores"][1 - state["poss"]]
+    if down == 4:
+        fg_dist = (100 - yl) + 17
+        if fg_dist <= 55 and not (q >= 4 and diff < -3 and clk < 180):
+            return "fg"
+        if (to_go <= 2 and yl >= 48) or (q >= 4 and diff < 0 and clk < 240):
+            return "inside_run" if to_go <= 1 else "quick_pass"
+        return "punt"
+    pass_p = off["pass_tendency"]
+    if down == 3 and to_go >= 7:
+        pass_p = 0.86
+    elif down == 3 and to_go <= 2:
+        pass_p = 0.35
+    if q >= 4 and diff < -7 and clk < 360:
+        pass_p = 0.86
+    elif q >= 4 and diff > 8 and clk < 300:
+        pass_p = 0.18
+    if random.random() < pass_p:
+        return random.choices(["quick_pass", "med_pass", "deep_pass"], weights=[45, 38, 17])[0]
+    return random.choices(["inside_run", "outside_run"], weights=[60, 40])[0]
+
+
+def cpu_pick_def_play(state):
+    down, to_go = state["down"], state["to_go"]
+    if down == 3 and to_go >= 8:
+        return random.choices(["pass_cover", "blitz", "balanced"], weights=[50, 30, 20])[0]
+    if to_go <= 2:
+        return random.choices(["stuff_run", "blitz", "balanced"], weights=[55, 25, 20])[0]
+    return random.choices(["balanced", "stuff_run", "pass_cover", "blitz"], weights=[45, 20, 20, 15])[0]
+
+
+def step_play(conn, state, user_off_play=None, user_def_play=None):
+    if state["finished"]:
+        return state
+    away = load_team(conn, state["away_id"])
+    home = load_team(conn, state["home_id"])
+    teams = [away, home]
+    poss = state["poss"]
+    off = teams[poss]
+    dfn = teams[1 - poss]
+    gstats = state["gstats"]
+
+    off_play = user_off_play or cpu_pick_off_play(off, state)
+    def_play = user_def_play or cpu_pick_def_play(state)
+
+    def add_log(msg):
+        state["log"].insert(0, msg)
+        state["log"] = state["log"][:25]
+
+    def kickoff(recv_idx):
+        state["poss"] = recv_idx
+        state["yl"] = 25 if random.random() < 0.65 else random.randint(18, 34)
+        state["down"] = 1
+        state["to_go"] = 10
+
+    def try_xp():
+        k = pick_pos(off, "K", 0)
+        pid = str(k["player_id"])
+        gstats[pid]["xp_att"] += 1
+        if random.random() < 0.90 + (k["kick_accuracy"] - 70) * 0.0025:
+            gstats[pid]["xp_made"] += 1
+            state["scores"][poss] += 1
+            return "XP GOOD"
+        return "XP MISS"
+
+    def assign_tackle():
+        pool = dfn["by_pos"]["LB"] * 3 + dfn["by_pos"]["DB"] * 2 + dfn["by_pos"]["DL"]
+        tkl = random.choice(pool)
+        gstats[str(tkl["player_id"])]["tackles"] += 1
+        return tkl
+
+    yl, down, to_go, q, clk = state["yl"], state["down"], state["to_go"], state["quarter"], state["clock"]
+    pfx = f"Q{q} {fmt_clk(clk)} {off['abbr']} {down}&{to_go} {fmt_yl(yl)}"
+
+    if off_play == "fg":
+        fg_dist = (100 - yl) + 17
+        k = pick_pos(off, "K", 0)
+        pid = str(k["player_id"])
+        gstats[pid]["fg_att"] += 1
+        prob = 1.08 - (fg_dist * 0.01) + ((k["kick_accuracy"] - 80) * 0.005)
+        if fg_dist > 50:
+            prob += ((k["kick_power"] - 85) * 0.008)
+        state["clock"] = max(0, clk - random.randint(4, 6))
+        if fg_dist <= 63 and random.random() < max(0.15, min(0.99, prob)):
+            gstats[pid]["fg_made"] += 1
+            state["scores"][poss] += 3
+            add_log(f"{pfx} -> {fg_dist}y FG GOOD! ({away['abbr']} {state['scores'][0]}-{state['scores'][1]} {home['abbr']})")
+            kickoff(1 - poss)
+        else:
+            add_log(f"{pfx} -> {fg_dist}y FG MISSED!")
+            state["poss"] = 1 - poss
+            state["yl"] = max(20, 100 - yl)
+            state["down"], state["to_go"] = 1, 10
+
+    elif off_play == "punt":
+        punt_dist = random.randint(39, 53)
+        spot = yl + punt_dist
+        state["clock"] = max(0, clk - random.randint(5, 8))
+        state["poss"] = 1 - poss
+        state["yl"] = 20 if spot >= 100 else 100 - spot
+        state["down"], state["to_go"] = 1, 10
+        add_log(f"{pfx} -> Punts {punt_dist}y ({'Touchback' if spot >= 100 else fmt_yl(state['yl'])})")
+
+    elif off_play in ("quick_pass", "med_pass", "deep_pass"):
+        qb = pick_pos(off, "QB", 0)
+        qbid = str(qb["player_id"])
+        ol_p = avg_rating(off["by_pos"]["OL"], "pass_block")
+        dl_r = avg_rating(dfn["by_pos"]["DL"] + dfn["by_pos"]["LB"][:1], "pass_rush")
+
+        sack_mult = 0.45 if off_play == "quick_pass" else (1.45 if off_play == "deep_pass" else 1.0)
+        if def_play == "blitz":
+            sack_mult *= 2.1
+        elif def_play == "pass_cover":
+            sack_mult *= 0.8
+        sack_p = max(0.015, min(0.22, (0.065 + (dl_r - ol_p) * 0.0025) * sack_mult))
+
+        if random.random() < sack_p:
+            loss = random.randint(4, 9)
+            yl -= loss
+            gstats[qbid]["sacks_taken"] += 1
+            rusher = random.choice(dfn["by_pos"]["DL"] + dfn["by_pos"]["LB"])
+            gstats[str(rusher["player_id"])]["sacks"] += 1
+            gstats[str(rusher["player_id"])]["tackles"] += 1
+            state["clock"] = max(0, clk - random.randint(28, 38))
+            if yl <= 0:
+                state["scores"][1 - poss] += 2
+                add_log(f"{pfx} -> SACKED in endzone by {sname(rusher['name'])}! SAFETY!")
+                state["poss"], state["yl"], state["down"], state["to_go"] = 1 - poss, 35, 1, 10
+            else:
+                state["yl"] = yl
+                state["down"] += 1
+                state["to_go"] += loss
+                add_log(f"{pfx} -> {sname(qb['name'])} SACKED -{loss}y by {sname(rusher['name'])}")
+        else:
+            wr1, wr2, wr3 = pick_pos(off, "WR", 0), pick_pos(off, "WR", 1), pick_pos(off, "WR", 2)
+            te, rb1 = pick_pos(off, "TE", 0), pick_pos(off, "RB", 0)
+            if off_play == "quick_pass":
+                target = random.choice([wr1]*3 + [wr2]*3 + [te]*3 + [rb1]*3)
+                air = random.randint(1, 7)
+            elif off_play == "med_pass":
+                target = random.choice([wr1]*4 + [wr2]*3 + [wr3]*2 + [te]*3)
+                air = random.randint(8, 17)
+            else:
+                target = random.choice([wr1]*5 + [wr2]*3 + [wr3]*2)
+                air = random.randint(18, 38)
+            air = min(air, 100 - yl)
+            tid = str(target["player_id"])
+
+            db_cov = avg_rating(dfn["by_pos"]["DB"], "coverage")
+            gstats[qbid]["pass_att"] += 1
+            gstats[tid]["targets"] += 1
+
+            comp_p = 0.72 - (air * 0.011) + (qb["throw_accuracy"] - 78) * 0.004
+            comp_p += (target["route_running"] + target["catching"] - 2 * db_cov) * 0.0025
+            if off_play == "quick_pass" and def_play == "blitz":
+                comp_p += 0.12
+            elif def_play == "stuff_run":
+                comp_p += 0.10
+            elif def_play == "pass_cover" and off_play in ("med_pass", "deep_pass"):
+                comp_p -= 0.12
+            comp_p = max(0.18, min(0.90, comp_p))
+
+            if random.random() < comp_p:
+                yac = 0
+                if yl + air < 100:
+                    def_tkl = avg_rating(dfn["by_pos"]["DB"] + dfn["by_pos"]["LB"], "tackling")
+                    yac_mean = 3.2 + (target["elusiveness"] - def_tkl) * 0.08
+                    if def_play == "blitz":
+                        yac_mean += 2.5
+                    yac = max(0, int(random.gauss(yac_mean, 3.0)))
+                    if random.random() < 0.045 and target["speed"] > 85:
+                        yac += random.randint(10, 28)
+
+                tot = min(100 - yl, air + yac)
+                yl += tot
+                gstats[qbid]["pass_comp"] += 1
+                gstats[qbid]["pass_yds"] += tot
+                gstats[tid]["rec"] += 1
+                gstats[tid]["rec_yds"] += tot
+
+                if yl >= 100:
+                    gstats[qbid]["pass_td"] += 1
+                    gstats[tid]["rec_td"] += 1
+                    state["scores"][poss] += 6
+                    xp = try_xp()
+                    state["clock"] = max(0, clk - random.randint(6, 12))
+                    add_log(f"{pfx} -> {tot}y TD PASS {sname(qb['name'])} to {sname(target['name'])}! ({xp})")
+                    if q >= 5:
+                        state["finished"] = True
+                        return state
+                    kickoff(1 - poss)
+                else:
+                    tkl = assign_tackle()
+                    state["clock"] = max(0, clk - random.randint(24, 36))
+                    state["yl"] = yl
+                    if tot >= to_go:
+                        state["down"], state["to_go"] = 1, min(10, 100 - yl)
+                    else:
+                        state["down"] += 1
+                        state["to_go"] -= tot
+                    add_log(f"{pfx} -> Pass to {sname(target['name'])} +{tot}y (tkl: {sname(tkl['name'])})")
+            else:
+                int_p = 0.06 + (db_cov - qb["awareness"]) * 0.002
+                if off_play == "deep_pass":
+                    int_p += 0.03
+                if def_play == "pass_cover":
+                    int_p += 0.02
+                state["clock"] = max(0, clk - random.randint(4, 7))
+                if random.random() < max(0.02, min(0.16, int_p)):
+                    gstats[qbid]["pass_int"] += 1
+                    db = random.choice(dfn["by_pos"]["DB"])
+                    gstats[str(db["player_id"])]["def_int"] += 1
+                    spot = yl + air
+                    state["poss"] = 1 - poss
+                    state["yl"] = 20 if spot >= 100 else max(1, 100 - spot)
+                    state["down"], state["to_go"] = 1, 10
+                    add_log(f"{pfx} -> INTERCEPTED by {sname(db['name'])}!")
+                else:
+                    state["down"] += 1
+                    add_log(f"{pfx} -> Incomplete to {sname(target['name'])}")
+    else:
+        rb = pick_pos(off, "RB", 0 if random.random() < 0.75 else 1)
+        rbid = str(rb["player_id"])
+        ol_r = avg_rating(off["by_pos"]["OL"], "run_block")
+        dl_r = avg_rating(dfn["by_pos"]["DL"] + dfn["by_pos"]["LB"], "run_defense")
+        mean = 4.2 + (ol_r - dl_r) * 0.07 + (rb["elusiveness"] - 78) * 0.05
+        std = 2.4 if off_play == "inside_run" else 4.1
+        if def_play == "stuff_run":
+            mean -= 1.5
+        elif def_play == "pass_cover":
+            mean += 1.4
+        elif def_play == "blitz" and off_play == "outside_run":
+            mean += 1.2
+        elif def_play == "blitz" and off_play == "inside_run":
+            mean -= 1.0
+
+        yds = int(round(random.gauss(mean, std)))
+        if random.random() < (0.07 if off_play == "outside_run" else 0.03) and rb["speed"] > 82:
+            yds += random.randint(12, 30)
+        yds = max(-5, min(100 - yl, yds))
+
+        if random.random() < 0.011:
+            gstats[rbid]["rush_att"] += 1
+            gstats[rbid]["fumbles_lost"] += 1
+            state["clock"] = max(0, clk - random.randint(12, 20))
+            state["poss"] = 1 - poss
+            state["yl"] = max(1, min(99, 100 - (yl + max(0, yds))))
+            state["down"], state["to_go"] = 1, 10
+            add_log(f"{pfx} -> {sname(rb['name'])} FUMBLES! Turnover!")
+        else:
+            yl += yds
+            gstats[rbid]["rush_att"] += 1
+            gstats[rbid]["rush_yds"] += yds
+            if yl <= 0:
+                state["scores"][1 - poss] += 2
+                state["clock"] = max(0, clk - 6)
+                add_log(f"{pfx} -> {sname(rb['name'])} tackled in endzone! SAFETY!")
+                state["poss"], state["yl"], state["down"], state["to_go"] = 1 - poss, 35, 1, 10
+            elif yl >= 100:
+                gstats[rbid]["rush_td"] += 1
+                state["scores"][poss] += 6
+                xp = try_xp()
+                state["clock"] = max(0, clk - random.randint(5, 10))
+                add_log(f"{pfx} -> {sname(rb['name'])} {yds}y RUSHING TD! ({xp})")
+                if q >= 5:
+                    state["finished"] = True
+                    return state
+                kickoff(1 - poss)
+            else:
+                tkl = assign_tackle()
+                state["clock"] = max(0, clk - random.randint(28, 40))
+                state["yl"] = yl
+                if yds >= to_go:
+                    state["down"], state["to_go"] = 1, min(10, 100 - yl)
+                else:
+                    state["down"] += 1
+                    state["to_go"] -= yds
+                add_log(f"{pfx} -> {sname(rb['name'])} rush {yds}y (tkl: {sname(tkl['name'])})")
+
+    if state["down"] > 4:
+        state["poss"] = 1 - state["poss"]
+        state["yl"] = max(1, min(99, 100 - state["yl"]))
+        state["down"], state["to_go"] = 1, 10
+        add_log(f" -> TURNOVER ON DOWNS! {teams[state['poss']]['abbr']} ball")
+
+    if state["clock"] <= 0:
+        if state["quarter"] == 2:
+            add_log(f"*** HALFTIME: {away['abbr']} {state['scores'][0]} - {home['abbr']} {state['scores'][1]} ***")
+            kickoff(1 - state["first_recv"])
+            state["quarter"] = 3
+            state["clock"] = 900
+        elif state["quarter"] in (1, 3):
+            state["quarter"] += 1
+            state["clock"] = 900
+            add_log(f"--- End of Q{state['quarter']-1} ---")
+        elif state["quarter"] == 4:
+            if state["scores"][0] != state["scores"][1]:
+                state["finished"] = True
+            else:
+                state["quarter"] = 5
+                state["clock"] = 600
+                kickoff(random.choice([0, 1]))
+                add_log("--- OVERTIME! ---")
+        else:
+            if state["scores"][0] != state["scores"][1] or not state["is_playoff"]:
+                state["finished"] = True
+            else:
+                state["quarter"] += 1
+                state["clock"] = 600
+                kickoff(random.choice([0, 1]))
+                add_log(f"--- OVERTIME {state['quarter']-4}! ---")
+    return state
+
+
+def finalize_game(conn, state):
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO games (season, week, is_playoff, home_team_id, away_team_id, home_score, away_score)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (state["season"], state["week"], 1 if state["is_playoff"] else 0,
+          state["home_id"], state["away_id"], state["scores"][1], state["scores"][0]))
+    gid = cur.lastrowid
+    away = load_team(conn, state["away_id"])
+    home = load_team(conn, state["home_id"])
+    for t in (away, home):
+        for p in t["players"]:
+            s = state["gstats"][str(p["player_id"])]
+            cols = ", ".join(s.keys())
+            phs = ", ".join(["?"] * len(s))
+            cur.execute(f"INSERT INTO player_game_stats (game_id, season, player_id, team_id, {cols}) VALUES (?, ?, ?, ?, {phs})",
+                        (gid, state["season"], p["player_id"], t["team_id"], *s.values()))
+    cur.execute("UPDATE schedule SET played = 1, game_id = ? WHERE sched_id = ?", (gid, state["sched_id"]))
+    conn.commit()
+    return gid
+
+
+def sim_full_matchup(conn, sched_row):
+    st = init_live_game(conn, sched_row)
+    while not st["finished"]:
+        step_play(conn, st)
+    return finalize_game(conn, st)
+
+
+# ==============================================================================
+# 4. SEASON PROGRESSION & OFFSEASON
+# ==============================================================================
+def get_standings(conn, season):
+    cur = conn.cursor()
+    teams = {r["team_id"]: {"tid": r["team_id"], "abbr": r["abbr"], "city": r["city"], "name": r["name"],
+                            "w": 0, "l": 0, "t": 0, "pf": 0, "pa": 0}
+             for r in cur.execute("SELECT * FROM teams").fetchall()}
+    for g in cur.execute("SELECT * FROM games WHERE season = ? AND is_playoff = 0", (season,)).fetchall():
+        h, a, hs, aws = g["home_team_id"], g["away_team_id"], g["home_score"], g["away_score"]
+        teams[h]["pf"] += hs
+        teams[h]["pa"] += aws
+        teams[a]["pf"] += aws
+        teams[a]["pa"] += hs
+        if hs > aws:
+            teams[h]["w"] += 1
+            teams[a]["l"] += 1
+        elif aws > hs:
+            teams[a]["w"] += 1
+            teams[h]["l"] += 1
+        else:
+            teams[h]["t"] += 1
+            teams[a]["t"] += 1
+
+    def skey(x):
+        gp = x["w"] + x["l"] + x["t"]
+        return ((x["w"] + 0.5 * x["t"]) / gp if gp else 0, x["pf"] - x["pa"], x["pf"])
+
+    return sorted(teams.values(), key=skey, reverse=True)
+
+
+def advance_week_if_ready(conn):
+    cur = conn.cursor()
+    st = cur.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+    season, week, phase = st["season"], st["week"], st["phase"]
+    if phase == "OFFSEASON":
+        return
+
+    for m in cur.execute("SELECT * FROM schedule WHERE season = ? AND week = ? AND played = 0", (season, week)).fetchall():
+        sim_full_matchup(conn, m)
+
+    if phase == "REG_SEASON":
+        if week < 14:
+            cur.execute("UPDATE league_state SET week = ? WHERE id = 1", (week + 1,))
+        else:
+            stand = get_standings(conn, season)
+            s1, s2, s3, s4 = stand[0]["tid"], stand[1]["tid"], stand[2]["tid"], stand[3]["tid"]
+            cur.execute("INSERT INTO schedule (season, week, home_team_id, away_team_id, is_playoff, round_name) VALUES (?, 15, ?, ?, 1, 'SEMIFINAL')", (season, s1, s4))
+            cur.execute("INSERT INTO schedule (season, week, home_team_id, away_team_id, is_playoff, round_name) VALUES (?, 15, ?, ?, 1, 'SEMIFINAL')", (season, s2, s3))
+            cur.execute("UPDATE league_state SET week = 15, phase = 'PLAYOFFS' WHERE id = 1")
+    elif phase == "PLAYOFFS":
+        if week == 15:
+            semis = cur.execute("SELECT g.* FROM schedule s JOIN games g ON s.game_id = g.game_id WHERE s.season = ? AND s.week = 15", (season,)).fetchall()
+            winners = [g["home_team_id"] if g["home_score"] > g["away_score"] else g["away_team_id"] for g in semis]
+            cur.execute("INSERT INTO schedule (season, week, home_team_id, away_team_id, is_playoff, round_name) VALUES (?, 16, ?, ?, 1, 'CHAMPIONSHIP')", (season, winners[0], winners[1]))
+            cur.execute("UPDATE league_state SET week = 16 WHERE id = 1")
+        else:
+            cg = cur.execute("SELECT * FROM games WHERE season = ? AND week = 16 AND is_playoff = 1", (season,)).fetchone()
+            champ_tid = cg["home_team_id"] if cg["home_score"] > cg["away_score"] else cg["away_team_id"]
+            mvp = cur.execute("""
+                SELECT p.player_id,
+                       (SUM(s.pass_yds) + SUM(s.pass_td)*25 - SUM(s.pass_int)*30
+                        + SUM(s.rush_yds)*1.5 + SUM(s.rush_td)*30
+                        + SUM(s.rec_yds)*1.5 + SUM(s.rec_td)*30) as mvp_score
+                FROM player_game_stats s JOIN games g ON s.game_id = g.game_id
+                JOIN players p ON s.player_id = p.player_id
+                WHERE s.season = ? AND g.is_playoff = 0
+                GROUP BY p.player_id ORDER BY mvp_score DESC LIMIT 1
+            """, (season,)).fetchone()
+            cur.execute("INSERT OR REPLACE INTO seasons (season, champion_team_id, mvp_player_id) VALUES (?, ?, ?)",
+                        (season, champ_tid, mvp["player_id"]))
+            cur.execute("UPDATE league_state SET phase = 'OFFSEASON' WHERE id = 1")
+    conn.commit()
+
+
+def run_offseason(conn):
+    cur = conn.cursor()
+    st = cur.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+    if st["phase"] != "OFFSEASON":
+        return ""
+    new_season = st["season"] + 1
+    rcols = ["speed", "awareness", "throw_power", "throw_accuracy", "elusiveness", "route_running",
+             "catching", "run_block", "pass_block", "pass_rush", "run_defense", "tackling", "coverage",
+             "kick_power", "kick_accuracy"]
+
+    ret_cnt, hof_names, draft_cnt = 0, [], 0
+    for p in cur.execute("SELECT * FROM players WHERE retired = 0").fetchall():
+        new_age = p["age"] + 1
+        dr = (0, 4) if new_age <= 24 else ((-1, 2) if new_age <= 29 else (-4, 0))
+        upd = {c: max(40, min(99, p[c] + random.randint(*dr))) for c in rcols}
+        retires = (new_age >= 36) or (new_age >= 32 and random.random() < 0.35) or (p["team_id"] is None and new_age >= 30)
+        set_sql = ", ".join(f"{k} = ?" for k in upd)
+
+        if retires:
+            ret_cnt += 1
+            cs = cur.execute("""
+                SELECT SUM(pass_yds) py, SUM(pass_td) pt, SUM(rush_yds) ry, SUM(rush_td) rt,
+                       SUM(rec_yds) cy, SUM(rec_td) ct, SUM(sacks) sk, SUM(def_int) di, SUM(tackles) tk
+                FROM player_game_stats WHERE player_id = ?
+            """, (p["player_id"],)).fetchone()
+            mvps = cur.execute("SELECT COUNT(*) c FROM seasons WHERE mvp_player_id = ?", (p["player_id"],)).fetchone()["c"]
+            hof = 1 if (cs and ((cs["py"] or 0) >= 22000 or (cs["pt"] or 0) >= 160 or (cs["ry"] or 0) >= 6500 or (cs["rt"] or 0) >= 55 or (cs["cy"] or 0) >= 6500 or (cs["ct"] or 0) >= 50 or (cs["sk"] or 0) >= 55 or (cs["di"] or 0) >= 22 or (cs["tk"] or 0) >= 450 or mvps >= 2)) else 0
+            if hof:
+                hof_names.append(p["name"])
+            cur.execute(f"UPDATE players SET age = ?, retired = 1, hof = ?, team_id = NULL, {set_sql} WHERE player_id = ?",
+                        (new_age, hof, *upd.values(), p["player_id"]))
+            cur.execute("INSERT INTO transactions (season, week, tx_type, player_id, details) VALUES (?, 0, 'RETIRED', ?, ?)",
+                        (new_season, p["player_id"], f"Retired age {new_age}" + (" [HOF!]" if hof else "")))
+        else:
+            cur.execute(f"UPDATE players SET age = ?, {set_sql} WHERE player_id = ?", (new_age, *upd.values(), p["player_id"]))
+
+    for t in cur.execute("SELECT * FROM teams").fetchall():
+        for pos, req in ROSTER_TEMPLATE:
+            cnt = cur.execute("SELECT COUNT(*) c FROM players WHERE team_id = ? AND pos = ? AND retired = 0", (t["team_id"], pos)).fetchone()["c"]
+            for idx in range(max(0, req - cnt)):
+                pid, _ = create_player(cur, t["team_id"], pos, random.randint(21, 22), new_season, depth_order=cnt + idx + 1)
+                cur.execute("INSERT INTO transactions (season, week, tx_type, player_id, details) VALUES (?, 0, 'DRAFTED', ?, ?)",
+                            (new_season, pid, f"Drafted by {t['abbr']}"))
+                draft_cnt += 1
+
+    for _ in range(8):
+        create_player(cur, None, random.choice([x[0] for x in ROSTER_TEMPLATE]), 21, new_season)
+
+    generate_season_schedule(conn, new_season)
+    cur.execute("UPDATE league_state SET season = ?, week = 1, phase = 'REG_SEASON', live_game_json = NULL WHERE id = 1", (new_season,))
+    conn.commit()
+    msg = f"{new_season} Ready! {ret_cnt} retired, {draft_cnt} rookies drafted."
+    if hof_names:
+        msg += f" HOF: {', '.join(hof_names)}"
+    return msg
+
+
+# ==============================================================================
+# 5. TKINTER MOBILE APP UI (RUNS DIRECTLY IN PYDROID 3)
+# ==============================================================================
+class GridironApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Gridiron GM")
+        self.root.configure(bg=BG)
+        self.conn = get_conn()
+        init_db(self.conn)
+        self.flash_msg = ""
+
+        # Top Header Bar
+        self.topbar = tk.Frame(root, bg=CARD, height=46, highlightbackground=BORDER, highlightthickness=1)
+        self.topbar.pack(fill="x", side="top")
+        self.lbl_title = tk.Label(self.topbar, text="GRIDIRON GM", bg=CARD, fg=ACCENT, font=("TkDefaultFont", 13, "bold"))
+        self.lbl_title.pack(side="left", padx=10, pady=8)
+        self.lbl_badge = tk.Label(self.topbar, text="", bg=BG, fg=MUTED, font=("TkDefaultFont", 9, "bold"), padx=8, pady=3)
+        self.lbl_badge.pack(side="right", padx=10)
+
+        # Bottom Navigation Bar
+        self.bnav = tk.Frame(root, bg=CARD, height=48, highlightbackground=BORDER, highlightthickness=1)
+        self.bnav.pack(fill="x", side="bottom")
+        self.nav_btns = {}
+        tabs = [("home", "Home"), ("game", "Play"), ("roster", "Roster"), ("standings", "League"), ("history", "History")]
+        for i, (key, label) in enumerate(tabs):
+            self.bnav.grid_columnconfigure(i, weight=1)
+            b = tk.Button(self.bnav, text=label, bg=CARD, fg=MUTED, bd=0, relief="flat",
+                          activebackground=SLATE, activeforeground=ACCENT,
+                          font=("TkDefaultFont", 10, "bold"), pady=10,
+                          command=lambda k=key: self.navigate(k))
+            b.grid(row=0, column=i, sticky="ew")
+            self.nav_btns[key] = b
+
+        # Scrollable Middle Area
+        mid = tk.Frame(root, bg=BG)
+        mid.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(mid, bg=BG, highlightthickness=0)
+        self.vbar = tk.Scrollbar(mid, orient="vertical", command=self.canvas.yview, width=26)
+        self.canvas.configure(yscrollcommand=self.vbar.set)
+        self.vbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        self.inner = tk.Frame(self.canvas, bg=BG, padx=8, pady=8)
+        self.win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfig(self.win_id, width=e.width))
+
+        # Touch-swipe scrolling support for Android
+        root.bind("<ButtonPress-1>", self._touch_start, add="+")
+        root.bind("<B1-Motion>", self._touch_drag, add="+")
+
+        self.navigate("home")
+
+    def _touch_start(self, e):
+        if not isinstance(e.widget, (tk.Button, tk.Scrollbar, tk.Text, tk.Listbox)):
+            self.canvas.scan_mark(0, e.y_root)
+
+    def _touch_drag(self, e):
+        if not isinstance(e.widget, (tk.Button, tk.Scrollbar, tk.Text, tk.Listbox)):
+            if self.inner.winfo_height() > self.canvas.winfo_height():
+                self.canvas.scan_dragto(0, e.y_root, gain=1)
+
+    def clear_body(self, active_tab="home"):
+        for w in self.inner.winfo_children():
+            w.destroy()
+        self.canvas.yview_moveto(0)
+        for k, b in self.nav_btns.items():
+            b.configure(fg=ACCENT if k == active_tab else MUTED)
+        st = self.conn.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+        if st:
+            ut = self.conn.execute("SELECT abbr FROM teams WHERE team_id = ?", (st["user_team_id"],)).fetchone()
+            self.lbl_badge.configure(text=f"{ut['abbr']} | {st['season']} Wk {st['week']}")
+        else:
+            self.lbl_badge.configure(text="Setup")
+
+    def make_card(self, title=None):
+        c = tk.Frame(self.inner, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=10, pady=10)
+        c.pack(fill="x", pady=(0, 8))
+        if title:
+            tk.Label(c, text=title.upper(), bg=CARD, fg=MUTED, font=("TkDefaultFont", 9, "bold"), anchor="w").pack(fill="x", pady=(0, 6))
+        return c
+
+    def mk_btn(self, parent, text, cmd, bg=BLUE, pady=8, font_size=10):
+        return tk.Button(parent, text=text, command=cmd, bg=bg, fg="#ffffff", bd=0, relief="flat",
+                         activebackground=bg, activeforeground="#ffffff",
+                         font=("TkDefaultFont", font_size, "bold"), pady=pady)
+
+    def player_btn(self, parent, pid, name, bg=CARD):
+        return tk.Button(parent, text=name, command=lambda p=pid: self.show_player(p),
+                         bg=bg, fg=ACCENT, bd=0, relief="flat", anchor="w",
+                         activebackground=bg, activeforeground=ACCENT,
+                         font=("TkDefaultFont", 10, "bold"))
+
+    def show_flash(self):
+        if self.flash_msg:
+            f = tk.Frame(self.inner, bg="#1e3a8a", highlightbackground=BLUE, highlightthickness=1, padx=8, pady=6)
+            f.pack(fill="x", pady=(0, 8))
+            tk.Label(f, text=self.flash_msg, bg="#1e3a8a", fg="#ffffff", wraplength=340, justify="left",
+                     font=("TkDefaultFont", 9, "bold")).pack(fill="x")
+            self.flash_msg = ""
+
+    def navigate(self, tab):
+        st = self.conn.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+        if not st:
+            self.show_setup()
+            return
+        if tab == "home":
+            self.show_home()
+        elif tab == "game":
+            self.show_game()
+        elif tab == "roster":
+            self.show_roster()
+        elif tab == "standings":
+            self.show_standings()
+        elif tab == "history":
+            self.show_history()
+
+    # --------------------------------------------------------------------------
+    # SCREEN: SETUP
+    # --------------------------------------------------------------------------
+    def show_setup(self):
+        self.clear_body("home")
+        c = self.make_card("Choose Your Franchise")
+        tk.Label(c, text="Select a team to begin the 2027 season:", bg=CARD, fg=TEXT, anchor="w").pack(fill="x", pady=(0, 8))
+        teams_list = [
+            (1, "Austin Outlaws (AUS) - Pass Heavy"),
+            (2, "Chicago Ironclads (CHI) - Ground & Pound"),
+            (3, "Seattle Storm (SEA) - Balanced Pass"),
+            (4, "Miami Sharks (MIA) - Air Raid"),
+            (5, "Denver Peaks (DEN) - Balanced"),
+            (6, "Boston Minutemen (BOS) - West Coast"),
+            (7, "Atlanta Phantoms (ATL) - Spread"),
+            (8, "Detroit Forgers (DET) - Smashmouth"),
+        ]
+        for tid, label in teams_list:
+            self.mk_btn(c, label, lambda t=tid: self._pick_team(t), bg=BLUE, pady=7).pack(fill="x", pady=3)
+
+    def _pick_team(self, tid):
+        if self.conn.execute("SELECT COUNT(*) c FROM league_state").fetchone()["c"] == 0:
+            create_new_league(self.conn, tid)
+        self.navigate("home")
+
+    # --------------------------------------------------------------------------
+    # SCREEN: HOME DASHBOARD
+    # --------------------------------------------------------------------------
+    def show_home(self):
+        self.clear_body("home")
+        self.show_flash()
+        st = self.conn.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+        ut = self.conn.execute("SELECT * FROM teams WHERE team_id = ?", (st["user_team_id"],)).fetchone()
+        stand = get_standings(self.conn, st["season"])
+        rec = next(x for x in stand if x["tid"] == ut["team_id"])
+        rank = stand.index(rec) + 1
+
+        c1 = self.make_card(f"{ut['city']} {ut['name']}")
+        row = tk.Frame(c1, bg=CARD)
+        row.pack(fill="x")
+        rec_str = f"{rec['w']}-{rec['l']}" + (f"-{rec['t']}" if rec["t"] else "")
+        for i, (val, lbl) in enumerate([(rec_str, "RECORD"), (f"#{rank}", "RANK"), (f"{rec['pf']-rec['pa']:+d}", "DIFF")]):
+            row.grid_columnconfigure(i, weight=1)
+            f = tk.Frame(row, bg=CARD)
+            f.grid(row=0, column=i)
+            tk.Label(f, text=val, bg=CARD, fg="#ffffff", font=("TkDefaultFont", 15, "bold")).pack()
+            tk.Label(f, text=lbl, bg=CARD, fg=MUTED, font=("TkDefaultFont", 8, "bold")).pack()
+
+        if st["phase"] == "OFFSEASON":
+            se = self.conn.execute("""
+                SELECT se.*, t.city, t.name tname, p.name mvp_name, p.player_id mvp_id
+                FROM seasons se JOIN teams t ON se.champion_team_id = t.team_id JOIN players p ON se.mvp_player_id = p.player_id
+                WHERE se.season = ?
+            """, (st["season"],)).fetchone()
+            c2 = self.make_card(f"{st['season']} Season Complete")
+            tk.Label(c2, text=f"Champion: {se['city']} {se['tname']}", bg=CARD, fg="#fbbf24", font=("TkDefaultFont", 11, "bold"), anchor="w").pack(fill="x")
+            mvpf = tk.Frame(c2, bg=CARD)
+            mvpf.pack(fill="x", pady=(2, 8))
+            tk.Label(mvpf, text="Season MVP: ", bg=CARD, fg=TEXT).pack(side="left")
+            self.player_btn(mvpf, se["mvp_id"], se["mvp_name"]).pack(side="left")
+            self.mk_btn(c2, "Run Aging, Retirements & Rookie Draft", self._do_offseason, bg=GREEN, pady=10).pack(fill="x")
+        else:
+            wk_lbl = f"Week {st['week']}" if st["phase"] == "REG_SEASON" else ("Semifinals" if st["week"] == 15 else "Championship Bowl")
+            c2 = self.make_card(f"{st['season']} - {wk_lbl}")
+            next_m = self.conn.execute("""
+                SELECT s.*, h.abbr ha, a.abbr aa FROM schedule s
+                JOIN teams h ON s.home_team_id = h.team_id JOIN teams a ON s.away_team_id = a.team_id
+                WHERE s.season = ? AND s.week = ? AND s.played = 0 AND (s.home_team_id = ? OR s.away_team_id = ?)
+            """, (st["season"], st["week"], ut["team_id"], ut["team_id"])).fetchone()
+
+            if st["live_game_json"]:
+                self.mk_btn(c2, "Resume Live Game (Call Plays)", lambda: self.show_game(), bg=GREEN, pady=10).pack(fill="x", pady=(0, 6))
+            elif next_m:
+                tk.Label(c2, text=f"Matchup: {next_m['aa']} @ {next_m['ha']}", bg=CARD, fg=TEXT, font=("TkDefaultFont", 11, "bold"), anchor="w").pack(fill="x", pady=(0, 6))
+                self.mk_btn(c2, "Play Live Game (Call Plays)", self._start_live_game, bg=GREEN, pady=10).pack(fill="x", pady=(0, 6))
+            else:
+                tk.Label(c2, text="Your team missed the playoffs.", bg=CARD, fg=MUTED, anchor="w").pack(fill="x", pady=(0, 6))
+
+            g = tk.Frame(c2, bg=CARD)
+            g.pack(fill="x")
+            g.grid_columnconfigure(0, weight=1)
+            g.grid_columnconfigure(1, weight=1)
+            self.mk_btn(g, "Sim Week", self._sim_week, bg=BLUE).grid(row=0, column=0, sticky="ew", padx=(0, 3))
+            self.mk_btn(g, "Sim Rest of Yr", self._sim_season, bg=AMBER).grid(row=0, column=1, sticky="ew", padx=(3, 0))
+
+        c3 = self.make_card("Front Office")
+        fg = tk.Frame(c3, bg=CARD)
+        fg.pack(fill="x")
+        fg.grid_columnconfigure(0, weight=1)
+        fg.grid_columnconfigure(1, weight=1)
+        self.mk_btn(fg, "Depth Chart", self.show_roster, bg=SLATE).grid(row=0, column=0, sticky="ew", padx=3, pady=3)
+        self.mk_btn(fg, "Free Agency", lambda: self.show_fa("ALL"), bg=SLATE).grid(row=0, column=1, sticky="ew", padx=3, pady=3)
+        self.mk_btn(fg, "Trade Machine", lambda: self.show_trade(), bg=SLATE).grid(row=1, column=0, sticky="ew", padx=3, pady=3)
+        self.mk_btn(fg, "Stat Leaders", lambda: self.show_leaders("season"), bg=SLATE).grid(row=1, column=1, sticky="ew", padx=3, pady=3)
+
+    def _start_live_game(self):
+        st = self.conn.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+        m = self.conn.execute("""
+            SELECT * FROM schedule WHERE season = ? AND week = ? AND played = 0
+            AND (home_team_id = ? OR away_team_id = ?)
+        """, (st["season"], st["week"], st["user_team_id"], st["user_team_id"])).fetchone()
+        if m and not st["live_game_json"]:
+            lg = init_live_game(self.conn, m)
+            self.conn.execute("UPDATE league_state SET live_game_json = ? WHERE id = 1", (json.dumps(lg),))
+            self.conn.commit()
+        self.show_game()
+
+    def _sim_week(self):
+        st = self.conn.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+        if st["live_game_json"]:
+            lg = json.loads(st["live_game_json"])
+            while not lg["finished"]:
+                step_play(self.conn, lg)
+            finalize_game(self.conn, lg)
+            self.conn.execute("UPDATE league_state SET live_game_json = NULL WHERE id = 1")
+            self.conn.commit()
+        advance_week_if_ready(self.conn)
+        self.show_home()
+
+    def _sim_season(self):
+        while True:
+            st = self.conn.execute("SELECT phase, live_game_json FROM league_state WHERE id = 1").fetchone()
+            if st["phase"] == "OFFSEASON":
+                break
+            if st["live_game_json"]:
+                lg = json.loads(st["live_game_json"])
+                while not lg["finished"]:
+                    step_play(self.conn, lg)
+                finalize_game(self.conn, lg)
+                self.conn.execute("UPDATE league_state SET live_game_json = NULL WHERE id = 1")
+                self.conn.commit()
+            advance_week_if_ready(self.conn)
+        self.show_standings()
+
+    def _do_offseason(self):
+        self.flash_msg = run_offseason(self.conn)
+        self.show_home()
+
+    # --------------------------------------------------------------------------
+    # SCREEN: LIVE PLAY-CALLING + VISUAL TURF FIELD
+    # --------------------------------------------------------------------------
+    def show_game(self):
+        self.clear_body("game")
+        st = self.conn.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+        if not st["live_game_json"]:
+            c = self.make_card("Game Day")
+            m = self.conn.execute("""
+                SELECT * FROM schedule WHERE season = ? AND week = ? AND played = 0
+                AND (home_team_id = ? OR away_team_id = ?)
+            """, (st["season"], st["week"], st["user_team_id"], st["user_team_id"])).fetchone()
+            if m:
+                self.mk_btn(c, "Kickoff Live Game", self._start_live_game, bg=GREEN, pady=10).pack(fill="x")
+            else:
+                tk.Label(c, text="No live game scheduled for your team this week.", bg=CARD, fg=MUTED).pack(fill="x")
+            return
+
+        lg = json.loads(st["live_game_json"])
+        away = self.conn.execute("SELECT * FROM teams WHERE team_id = ?", (lg["away_id"],)).fetchone()
+        home = self.conn.execute("SELECT * FROM teams WHERE team_id = ?", (lg["home_id"],)).fetchone()
+        user_idx = 0 if lg["away_id"] == st["user_team_id"] else 1
+        on_off = (lg["poss"] == user_idx)
+
+        # Scorebug + Visual Turf Canvas
+        sb = self.make_card()
+        top = tk.Frame(sb, bg=CARD)
+        top.pack(fill="x")
+        top.grid_columnconfigure(0, weight=1)
+        top.grid_columnconfigure(1, weight=1)
+        top.grid_columnconfigure(2, weight=1)
+        q_str = f"Q{lg['quarter']}" if lg["quarter"] <= 4 else f"OT{lg['quarter']-4}"
+        a_lbl = ("* " if lg["poss"] == 0 else "") + f"{away['abbr']} {lg['scores'][0]}"
+        h_lbl = f"{lg['scores'][1]} {home['abbr']}" + (" *" if lg["poss"] == 1 else "")
+        tk.Label(top, text=a_lbl, bg=CARD, fg="#ffffff", font=("TkDefaultFont", 14, "bold"), anchor="w").grid(row=0, column=0, sticky="w")
+        tk.Label(top, text=f"{q_str}  {fmt_clk(lg['clock'])}", bg=CARD, fg=MUTED, font=("TkDefaultFont", 10, "bold")).grid(row=0, column=1)
+        tk.Label(top, text=h_lbl, bg=CARD, fg="#ffffff", font=("TkDefaultFont", 14, "bold"), anchor="e").grid(row=0, column=2, sticky="e")
+
+        poss_abbr = away["abbr"] if lg["poss"] == 0 else home["abbr"]
+        tk.Label(sb, text=f"{poss_abbr} BALL  |  {lg['down']} & {lg['to_go']} @ {fmt_yl(lg['yl'])}",
+                 bg=CARD, fg="#fbbf24", font=("TkDefaultFont", 10, "bold")).pack(pady=(4, 4))
+
+        field = tk.Canvas(sb, height=44, bg="#15803d", highlightbackground="#cbd5e1", highlightthickness=1)
+        field.pack(fill="x", pady=(2, 2))
+        def draw_field(event):
+            field.delete("all")
+            w, h = event.width, event.height
+            ez = max(14, int(w * 0.06))
+            fw = w - 2 * ez
+            field.create_rectangle(0, 0, ez, h, fill="#1e3a8a", outline="")
+            field.create_rectangle(w - ez, 0, w, h, fill="#991b1b", outline="")
+            for yd in range(10, 100, 10):
+                x = ez + (yd / 100.0) * fw
+                field.create_line(x, 0, x, h, fill="#4ade80", width=1)
+                if yd in (20, 50, 80):
+                    field.create_text(x, h - 8, text=str(50 if yd == 50 else 20), fill="#dcfce7", font=("TkDefaultFont", 7, "bold"))
+            fx = ez + (min(100, lg["yl"] + lg["to_go"]) / 100.0) * fw
+            field.create_line(fx, 0, fx, h, fill="#facc15", width=2)
+            bx = ez + (lg["yl"] / 100.0) * fw
+            field.create_oval(bx - 6, h // 2 - 6, bx + 6, h // 2 + 6, fill="#92400e", outline="#ffffff", width=2)
+        field.bind("<Configure>", draw_field)
+
+        # Play-Calling Buttons
+        pc = self.make_card("Call Offensive Play" if on_off else "Call Defensive Play")
+        g = tk.Frame(pc, bg=CARD)
+        g.pack(fill="x")
+        g.grid_columnconfigure(0, weight=1)
+        g.grid_columnconfigure(1, weight=1)
+
+        if on_off:
+            plays = [
+                ("Inside Run\n(Safe / Clock)", "inside_run", GREEN),
+                ("Outside Toss\n(Big Play / Risk)", "outside_run", GREEN),
+                ("Quick Slant\n(High % vs Blitz)", "quick_pass", BLUE),
+                ("Play Action\n(Medium Gains)", "med_pass", BLUE),
+                ("Deep Bomb\n(High Risk/Reward)", "deep_pass", AMBER),
+                ("Field Goal\n(Kick 3 Pts)", "fg", SLATE),
+            ]
+            for idx, (txt, code, col) in enumerate(plays):
+                self.mk_btn(g, txt, lambda c=code: self._call_play("play", c), bg=col, pady=7, font_size=9).grid(row=idx // 2, column=idx % 2, sticky="ew", padx=2, pady=2)
+            self.mk_btn(g, "Punt Ball", lambda: self._call_play("play", "punt"), bg=SLATE, pady=6, font_size=9).grid(row=3, column=0, sticky="ew", padx=2, pady=2)
+            self.mk_btn(g, "Sim Drive", lambda: self._call_play("sim_drive"), bg=SLATE, pady=6, font_size=9).grid(row=3, column=1, sticky="ew", padx=2, pady=2)
+        else:
+            plays = [
+                ("Stuff Run\n(Stop RB)", "stuff_run", RED),
+                ("Base Cover\n(Balanced)", "balanced", SLATE),
+                ("Cover Deep\n(Stop Bombs)", "pass_cover", BLUE),
+                ("All-Out Blitz\n(Sack / Big Risk)", "blitz", AMBER),
+            ]
+            for idx, (txt, code, col) in enumerate(plays):
+                self.mk_btn(g, txt, lambda c=code: self._call_play("play", c), bg=col, pady=7, font_size=9).grid(row=idx // 2, column=idx % 2, sticky="ew", padx=2, pady=2)
+            self.mk_btn(pc, "Sim Defense (Get Ball Back)", lambda: self._call_play("sim_def"), bg=SLATE, pady=7, font_size=9).pack(fill="x", pady=(4, 0))
+
+        # Play-by-Play Log
+        lc = self.make_card("Play-by-Play")
+        log_txt = tk.Text(lc, height=9, bg=BG, fg=TEXT, bd=0, wrap="word", font=("TkDefaultFont", 9))
+        log_txt.pack(fill="x")
+        log_txt.tag_configure("td", foreground="#4ade80", font=("TkDefaultFont", 9, "bold"))
+        log_txt.tag_configure("to", foreground="#f87171", font=("TkDefaultFont", 9, "bold"))
+        log_txt.tag_configure("fg", foreground="#fbbf24", font=("TkDefaultFont", 9, "bold"))
+        for line in lg["log"]:
+            tag = "td" if ("TD" in line or "HALFTIME" in line) else ("to" if ("INTERCEPTED" in line or "FUMBLES" in line or "TURNOVER" in line or "SAFETY" in line) else ("fg" if "FG GOOD" in line else ""))
+            log_txt.insert("end", line + "\n", tag)
+        log_txt.configure(state="disabled")
+        self.mk_btn(lc, "Sim Rest of Game", lambda: self._call_play("sim_rest"), bg=SLATE, pady=6, font_size=9).pack(fill="x", pady=(6, 0))
+
+    def _call_play(self, action, play=None):
+        st = self.conn.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+        if not st["live_game_json"]:
+            self.show_game()
+            return
+        lg = json.loads(st["live_game_json"])
+        user_idx = 0 if lg["away_id"] == st["user_team_id"] else 1
+
+        if action == "play":
+            if lg["poss"] == user_idx:
+                step_play(self.conn, lg, user_off_play=play)
+            else:
+                step_play(self.conn, lg, user_def_play=play)
+        elif action == "sim_def":
+            g = 0
+            while not lg["finished"] and lg["poss"] != user_idx and g < 40:
+                step_play(self.conn, lg)
+                g += 1
+        elif action == "sim_drive":
+            sp, g = lg["poss"], 0
+            while not lg["finished"] and lg["poss"] == sp and g < 30:
+                step_play(self.conn, lg)
+                g += 1
+        elif action == "sim_rest":
+            while not lg["finished"]:
+                step_play(self.conn, lg)
+
+        if lg["finished"]:
+            gid = finalize_game(self.conn, lg)
+            self.conn.execute("UPDATE league_state SET live_game_json = NULL WHERE id = 1")
+            self.conn.commit()
+            advance_week_if_ready(self.conn)
+            self.show_boxscore(gid)
+        else:
+            self.conn.execute("UPDATE league_state SET live_game_json = ? WHERE id = 1", (json.dumps(lg),))
+            self.conn.commit()
+            self.show_game()
+
+    # --------------------------------------------------------------------------
+    # SCREEN: ROSTER, FREE AGENCY & TRADE MACHINE
+    # --------------------------------------------------------------------------
+    def show_roster(self):
+        self.clear_body("roster")
+        self.show_flash()
+        st = self.conn.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+        ut = self.conn.execute("SELECT * FROM teams WHERE team_id = ?", (st["user_team_id"],)).fetchone()
+        players = self.conn.execute("SELECT * FROM players WHERE team_id = ? AND retired = 0 ORDER BY pos, depth_order, player_id", (ut["team_id"],)).fetchall()
+
+        top = self.make_card(f"{ut['abbr']} Roster ({len(players)}/{MAX_ROSTER})")
+        bf = tk.Frame(top, bg=CARD)
+        bf.pack(fill="x", pady=(0, 6))
+        bf.grid_columnconfigure(0, weight=1)
+        bf.grid_columnconfigure(1, weight=1)
+        self.mk_btn(bf, "+ Free Agency", lambda: self.show_fa("ALL"), bg=GREEN, pady=6, font_size=9).grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self.mk_btn(bf, "Trade Machine", lambda: self.show_trade(), bg=AMBER, pady=6, font_size=9).grid(row=0, column=1, sticky="ew", padx=(3, 0))
+
+        pos_cnt = {}
+        for p in players:
+            pos_cnt[p["pos"]] = pos_cnt.get(p["pos"], 0) + 1
+
+        tbl = tk.Frame(top, bg=CARD)
+        tbl.pack(fill="x")
+        tbl.grid_columnconfigure(1, weight=1)
+        for i, p in enumerate(players):
+            tk.Label(tbl, text=p["pos"], bg=CARD, fg=MUTED, font=("TkDefaultFont", 9, "bold"), width=3, anchor="w").grid(row=i, column=0, sticky="w", pady=2)
+            self.player_btn(tbl, p["player_id"], f"{p['name']} ({p['age']})").grid(row=i, column=1, sticky="w")
+            tk.Label(tbl, text=str(calc_ovr(p)), bg=CARD, fg="#ffffff", font=("TkDefaultFont", 10, "bold"), width=3).grid(row=i, column=2)
+            if p["depth_order"] > 1:
+                self.mk_btn(tbl, "#1", lambda pid=p["player_id"]: self._promote(pid), bg=BLUE, pady=2, font_size=8).grid(row=i, column=3, padx=2)
+            else:
+                tk.Label(tbl, text="STR", bg=CARD, fg="#22c55e", font=("TkDefaultFont", 8, "bold")).grid(row=i, column=3, padx=2)
+            if pos_cnt[p["pos"]] > MIN_POS[p["pos"]]:
+                self.mk_btn(tbl, "Cut", lambda pid=p["player_id"]: self._cut(pid), bg=RED, pady=2, font_size=8).grid(row=i, column=4, padx=2)
+
+    def _promote(self, pid):
+        st = self.conn.execute("SELECT user_team_id FROM league_state WHERE id = 1").fetchone()
+        p = self.conn.execute("SELECT * FROM players WHERE player_id = ? AND team_id = ?", (pid, st["user_team_id"])).fetchone()
+        if p:
+            self.conn.execute("UPDATE players SET depth_order = depth_order + 1 WHERE team_id = ? AND pos = ?", (st["user_team_id"], p["pos"]))
+            self.conn.execute("UPDATE players SET depth_order = 1 WHERE player_id = ?", (pid,))
+            self.conn.commit()
+        self.show_roster()
+
+    def _cut(self, pid):
+        st = self.conn.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+        p = self.conn.execute("SELECT * FROM players WHERE player_id = ? AND team_id = ?", (pid, st["user_team_id"])).fetchone()
+        if p:
+            cnt = self.conn.execute("SELECT COUNT(*) c FROM players WHERE team_id = ? AND pos = ? AND retired = 0", (st["user_team_id"], p["pos"])).fetchone()["c"]
+            if cnt > MIN_POS[p["pos"]]:
+                self.conn.execute("UPDATE players SET team_id = NULL WHERE player_id = ?", (pid,))
+                self.conn.execute("INSERT INTO transactions (season, week, tx_type, player_id, details) VALUES (?, ?, 'CUT', ?, 'Released to FA')",
+                                  (st["season"], st["week"], pid))
+                self.conn.commit()
+                self.flash_msg = f"Released {p['name']}."
+        self.show_roster()
+
+    def show_fa(self, pos_filter="ALL"):
+        self.clear_body("roster")
+        st = self.conn.execute("SELECT * FROM league_state WHERE id = 1").fetchone()
+        rcnt = self.conn.execute("SELECT COUNT(*) c FROM players WHERE team_id = ? AND retired = 0", (st["user_team_id"],)).fetchone()["c"]
+        c = self.make_card(f"Free Agency ({rcnt}/{MAX_ROSTER} Spots)")
+
+        pf = tk.Frame(c, bg=CARD)
+        pf.pack(fill="x", pady=(0, 6
