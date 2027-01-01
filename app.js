@@ -1,0 +1,608 @@
+// Gridiron GM Pro V3 - Complete Mobile UI (16 Teams, Cap, Draft, Bracket, Routes)
+const App = (() => {
+  let postGame = null, justPlayed = false, previewMode = false, previewCode = null;
+  let faPos = "ALL", draftPos = "ALL", leagueView = "standings", leaderScope = "season", histView = "champs";
+  let trTid = null, trMyP = [], trMyPk = [], trThP = [], trThPk = [];
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+  const plink = (pid, txt) => `<a class="plink" onclick="App.player(${pid})">${esc(txt)}</a>`;
+  const tlink = (tid, txt) => `<a class="plink" onclick="App.team(${tid})">${esc(txt)}</a>`;
+
+  function toast(msg) {
+    const el = $("toast"); el.textContent = msg; el.classList.remove("hidden");
+    clearTimeout(el._t); el._t = setTimeout(() => el.classList.add("hidden"), 2800);
+  }
+
+  function setChrome(activeTab) {
+    document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === activeTab));
+    const db = Engine.db, badge = $("top-badge");
+    if (!db) { badge.textContent = "Setup"; badge.style.background = "#2b3854"; return; }
+    const ut = Engine.getTeam(db.userTeamId);
+    const lbl = db.phase === "RESIGN" ? "Re-Sign" : (db.phase === "DRAFT" ? "Draft" : `Wk ${db.week}`);
+    badge.textContent = `${ut.abbr} • ${db.season} ${lbl}`;
+    badge.style.background = ut.col;
+  }
+
+  function nav(t) {
+    Field.cancel(); postGame = null; previewCode = null;
+    if (!Engine.db) return renderSetup();
+    setChrome(t); window.scrollTo(0, 0);
+    ({ home: renderHome, game: renderGame, roster: renderRoster, standings: renderLeague, history: renderHistory })[t]();
+  }
+
+  function renderSetup() {
+    setChrome("home");
+    const renderConf = (conf, title) => `<div class="card"><div class="card-title" style="margin-bottom:8px;">${title}</div>` +
+      GameData.FRANCHISES.filter(f => f.conf === conf).map(f => `
+        <button class="btn" style="background:${f.col};margin-bottom:6px;flex-direction:row;justify-content:space-between;" onclick="App.pickTeam(${f.id})">
+          <span style="display:flex;align-items:center;gap:8px;">${GameData.helmetSvg(f)} <span>${f.city} ${f.name} (${f.abbr})</span></span>
+          <small style="opacity:0.85;font-weight:500;">${f.div} &bull; ${f.style}</small>
+        </button>`).join("") + `</div>`;
+    $("app").innerHTML = renderConf("AC", "American Conference (AC)") + renderConf("NC", "National Conference (NC)");
+  }
+
+  function renderHome() {
+    const db = Engine.db, ut = Engine.getTeam(db.userTeamId);
+    const stand = Engine.getStandings(db.season, ut.conf), rec = stand.find(x => x.tid === ut.id), rank = stand.indexOf(rec) + 1;
+    const space = GM.capSpace(ut.id);
+    const inj = Engine.getPlayers(ut.id).filter(p => p.injWks > 0);
+    const injHtml = inj.length ? `<div style="margin-top:8px;font-size:11px;color:#f87171;font-weight:700;">Injuries: ${inj.map(p => `${Engine.sname(p.name)} (${p.pos} ${p.injWks}w)`).join(", ")}</div>` : "";
+
+    let actionCard = "";
+    if (db.phase === "RESIGN") {
+      actionCard = `<div class="card"><div class="card-title" style="margin-bottom:6px;">${db.season} Offseason: Re-Signings</div>
+        <p style="margin-bottom:10px;color:var(--muted);">Review season awards and decide on ${db.expiring.length} expiring contract(s) before the Rookie Draft.</p>
+        <button class="btn btn-green" onclick="App.resignScreen()">Open Re-Signings &amp; Awards</button></div>`;
+    } else if (db.phase === "DRAFT") {
+      actionCard = `<div class="card"><div class="card-title" style="margin-bottom:6px;">${db.draft.year} Live Rookie Draft</div>
+        <p style="margin-bottom:10px;color:var(--muted);">Pick #${db.draft.idx + 1} of ${db.draft.order.length} is on the clock!</p>
+        <button class="btn btn-amber" onclick="App.draftScreen()">Enter Draft Room</button></div>`;
+    } else {
+      const wkLbl = db.phase === "REG_SEASON" ? `Week ${db.week}` : (db.week === 18 ? "Conf Semis" : (db.week === 19 ? "Conf Finals" : "GRIDIRON BOWL"));
+      const nm = db.schedule.find(s => s.season === db.season && s.week === db.week && !s.played && (s.homeId === ut.id || s.awayId === ut.id));
+      let playBtn = `<p style="color:var(--muted);margin-bottom:10px;">Your team is eliminated from playoffs.</p>`;
+      if (db.liveGame) playBtn = `<button class="btn btn-green" style="margin-bottom:8px;" onclick="App.nav('game')">Resume Live Game</button>`;
+      else if (nm) {
+        const aw = Engine.getTeam(nm.awayId), hm = Engine.getTeam(nm.homeId);
+        playBtn = `<div style="display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:10px;font-size:15px;font-weight:800;">
+          ${GameData.helmetSvg(aw)} <span>${aw.abbr} @ ${hm.abbr}</span> ${GameData.helmetSvg(hm)}</div>
+          <button class="btn btn-green" style="margin-bottom:8px;" onclick="App.startGame()">Play Live Game (Call Plays)</button>`;
+      }
+      actionCard = `<div class="card"><div class="card-title" style="margin-bottom:8px;">${db.season} &bull; ${wkLbl}</div>${playBtn}
+        <div class="grid2"><button class="btn btn-primary" onclick="App.simWeek()">Sim Week</button><button class="btn btn-amber" onclick="App.simSeason()">Sim Rest of Yr</button></div></div>`;
+    }
+
+    $("app").innerHTML = `
+      <div class="card" style="border-top:3px solid ${ut.col};">
+        <div class="card-hdr"><span style="display:flex;align-items:center;gap:8px;font-weight:800;font-size:15px;">${GameData.helmetSvg(ut)} ${ut.city} ${ut.name}</span>
+          <button class="btn btn-xs btn-slate" onclick="App.team(${ut.id})">History</button></div>
+        <div class="grid3">
+          <div class="stat-box"><div class="stat-val">${rec.w}-${rec.l}${rec.t?'-'+rec.t:''}</div><div class="stat-lbl">${ut.conf} #${rank}</div></div>
+          <div class="stat-box"><div class="stat-val">${rec.pf-rec.pa>=0?'+':''}${rec.pf-rec.pa}</div><div class="stat-lbl">PT DIFF</div></div>
+          <div class="stat-box"><div class="stat-val" style="color:${space<5?'#f87171':'#4ade80'}">$${space}M</div><div class="stat-lbl">CAP SPACE</div></div>
+        </div>${injHtml}
+      </div>
+      ${actionCard}
+      <div class="card"><div class="card-title" style="margin-bottom:8px;">Front Office</div>
+        <div class="grid2">
+          <button class="btn btn-slate" onclick="App.nav('roster')">Depth Chart</button>
+          <button class="btn btn-slate" onclick="App.fa('ALL')">Free Agency</button>
+          <button class="btn btn-slate" onclick="App.trade()">Trade Machine</button>
+          <button class="btn btn-slate" onclick="App.coaches()">Coaches &amp; Plan</button>
+          <button class="btn btn-slate" onclick="App.leagueTab('rankings')">Team Rankings</button>
+          <button class="btn btn-slate" onclick="App.leagueTab('leaders')">Stat Leaders</button>
+        </div>
+      </div>
+      <div style="text-align:center;margin-top:12px;"><button class="btn btn-xs btn-slate" onclick="App.reset()">Reset Franchise</button></div>`;
+  }
+
+  function renderGame() {
+    const db = Engine.db, lg = postGame ? postGame.lg : db.liveGame, postGid = postGame ? postGame.gid : null;
+    if (!lg) {
+      const m = db.schedule.find(s => s.season === db.season && s.week === db.week && !s.played && (s.homeId === db.userTeamId || s.awayId === db.userTeamId));
+      $("app").innerHTML = `<div class="card"><div class="card-title" style="margin-bottom:8px;">Game Day</div>
+        ${m ? `<button class="btn btn-green" onclick="App.startGame()">Kickoff Live Game</button>` : `<p style="color:var(--muted);">No active game for your team right now.</p>`}</div>`;
+      return;
+    }
+
+    const aw = Engine.getTeam(lg.awayId), hm = Engine.getTeam(lg.homeId);
+    const uidx = lg.awayId === db.userTeamId ? 0 : 1, onOff = lg.poss === uidx;
+    const qStr = lg.quarter <= 4 ? `Q${lg.quarter}` : `OT${lg.quarter - 4}`;
+    const toA = "●".repeat(lg.timeouts[0]) + "○".repeat(3 - lg.timeouts[0]);
+    const toH = "●".repeat(lg.timeouts[1]) + "○".repeat(3 - lg.timeouts[1]);
+    const sit = lg.patPending ? "PAT / 2-PT" : `${lg.down} & ${lg.toGo} @ ${Engine.fmtYl(lg.yl)}`;
+    const hWin = Engine.calcWinProb(lg), aWin = 100 - hWin;
+
+    let controls = "";
+    if (postGid) {
+      controls = `<div class="card"><div class="card-title" style="margin-bottom:8px;">Final Whistle</div>
+        <button class="btn btn-green" onclick="App.boxscore(${postGid})">View Final Box Score</button></div>`;
+    } else if (lg.patPending) {
+      controls = `<div class="card"><div class="card-title" style="margin-bottom:8px;">${onOff ? "Extra Point / 2-Pt" : "Defend Point After"}</div>
+        <div class="grid2">${onOff ? `
+          <button class="btn btn-primary play-btn" onclick="App.callPlay('play','xp')"><div class="play-info"><span class="play-name">Kick XP (+1)</span><span class="play-desc">~94% Safe</span></div></button>
+          <button class="btn btn-amber play-btn" onclick="App.callPlay('play','two_pt')"><div class="play-info"><span class="play-name">Go For 2 (+2)</span><span class="play-desc">~48% Run</span></div></button>` : `
+          <button class="btn btn-red play-btn" onclick="App.callPlay('play','goal_line')"><div class="play-info"><span class="play-name">Goal Line D</span><span class="play-desc">Stuff 2-Pt</span></div></button>
+          <button class="btn btn-slate play-btn" onclick="App.callPlay('play','balanced')"><div class="play-info"><span class="play-name">Base Cover</span><span class="play-desc">Balanced</span></div></button>`}
+        </div></div>`;
+    } else {
+      const offPlays = [
+        ["Inside Run","Safe • Clock","inside_run","btn-green"], ["Outside Toss","Speed / Risk","outside_toss","btn-green"],
+        ["QB Sneak","Short Yd","qb_sneak","btn-green"], ["HB Screen","Beats Blitz","screen_pass","btn-primary"],
+        ["Quick Slant","Fast Release","quick_slant","btn-primary"], ["Med Crossers","8-16 Yards","med_cross","btn-primary"],
+        ["PA Bootleg","Beats Box","pa_bootleg","btn-amber"], ["Deep Post","18-36 Yards","deep_post","btn-amber"],
+        ["Hail Mary","Bomb","hail_mary","btn-red"], ["Field Goal","Kick 3 Pts","fg","btn-slate"]
+      ];
+      const defPlays = [
+        ["Goal Line","Stop Sneak","goal_line","btn-red"], ["Stuff Run","8-Man Box","stuff_run","btn-red"],
+        ["Base Nickel","Balanced","balanced","btn-slate"], ["Cover 2","Short/Flat","cover_2","btn-primary"],
+        ["Cover 3","Deep Zones","cover_3","btn-primary"], ["Man Press","Tight Cov","man_press","btn-primary"],
+        ["QB Spy","Boot/Screen","qb_spy","btn-amber"], ["Zone Blitz","Sack Risk!","zone_blitz","btn-amber"]
+      ];
+      const pBtns = (onOff ? offPlays : defPlays).map(([n,d,c,cls]) => {
+        const activeRing = previewCode === c ? "outline:2px solid #facc15;" : "";
+        return `<button class="btn ${cls} play-btn" style="${activeRing}" onclick="App.tapPlay('${c}')">
+          <div class="play-info"><span class="play-name">${n}</span><span class="play-desc">${d}</span></div>
+          ${GameData.playIcon(c)}
+        </button>`;
+      }).join("");
+      const snapBar = (previewMode && previewCode && onOff)
+        ? `<button class="btn btn-green" style="margin-top:8px;" onclick="App.callPlay('play','${previewCode}')">SNAP PLAY: ${previewCode.replace("_"," ").toUpperCase()}</button>` : "";
+      const utilRow = onOff
+        ? `<div class="grid2" style="margin-top:7px;"><button class="btn btn-slate btn-sm" style="width:100%" onclick="App.callPlay('play','punt')">Punt Ball</button><button class="btn btn-slate btn-sm" style="width:100%" onclick="App.callPlay('sim_drive')">Sim Drive</button></div>`
+        : `<button class="btn btn-slate btn-sm" style="width:100%;margin-top:7px;" onclick="App.callPlay('sim_def')">Sim Defense</button>`;
+      const toLeft = lg.timeouts[uidx];
+      controls = `<div class="card"><div class="card-hdr"><span class="card-title">${onOff ? "Offensive Playbook" : "Defensive Playbook"}</span>
+          ${onOff ? `<button class="btn btn-xs ${previewMode?'btn-amber':'btn-slate'}" onclick="App.togglePreview()">Routes: ${previewMode?'PREVIEW':'1-TAP'}</button>` : ""}</div>
+        <div class="grid2">${pBtns}</div>${snapBar}${utilRow}
+        <div class="grid3" style="margin-top:7px;">
+          <button class="btn btn-xs ${toLeft>0?'btn-amber':'btn-slate'}" style="width:100%;padding:7px" onclick="App.timeout()">Timeout (${toLeft})</button>
+          <button class="btn btn-xs ${lg.hurryUp?'btn-primary':'btn-slate'}" style="width:100%;padding:7px" onclick="App.hurry()">Hurry: ${lg.hurryUp?'ON':'OFF'}</button>
+          <button class="btn btn-xs btn-slate" style="width:100%;padding:7px" onclick="App.liveStats()">Live Stats</button>
+        </div></div>`;
+    }
+
+    const logHtml = lg.log.map(m => {
+      const cls = (m.includes("TD") || m.includes("2-PT CONVERSION GOOD")) ? "log-td" : (["INTERCEPTED","FUMBLES","TURNOVER","SAFETY","INJURY"].some(x => m.includes(x)) ? "log-to" : (["FG GOOD","TWO-MINUTE","PENALTY"].some(x => m.includes(x)) ? "log-fg" : ""));
+      return `<div class="log-line ${cls}">${esc(m)}</div>`;
+    }).join("");
+
+    $("app").innerHTML = `
+      <div class="scorebug">
+        <div class="sb-row">
+          <div class="sb-team">${GameData.helmetSvg(aw)} ${lg.poss===0?'<span style="color:#fbbf24">&#9654;</span>':''}${aw.abbr} ${lg.scores[0]}</div>
+          <div class="sb-mid">${qStr} &bull; ${Engine.fmtClk(lg.clock)}<br><small>${lg.weather}</small></div>
+          <div class="sb-team">${lg.scores[1]} ${hm.abbr}${lg.poss===1?'<span style="color:#fbbf24">&#9664;</span>':''} ${GameData.helmetSvg(hm)}</div>
+        </div>
+        <div class="sb-sub"><span class="to-dots">${toA}</span><span>${lg.poss===0?aw.abbr:hm.abbr} &bull; ${sit}</span><span class="to-dots">${toH}</span></div>
+        <div class="wp-wrap"><div class="wp-lbl"><span>${aw.abbr} ${aWin}%</span><span>WIN PROB</span><span>${hWin}% ${hm.abbr}</span></div>
+          <div class="wp-bar"><div style="width:${aWin}%;background:${aw.col}"></div><div style="width:${hWin}%;background:${hm.col}"></div></div></div>
+        <canvas id="fieldCanvas"></canvas>
+      </div>
+      ${controls}
+      <div class="card"><div class="card-title" style="margin-bottom:6px;">Play-by-Play</div>
+        <div class="log-box">${logHtml}</div>
+        ${!postGid ? `<button class="btn btn-slate btn-sm" style="width:100%;margin-top:7px;" onclick="App.callPlay('sim_rest')">Sim Rest of Game</button>` : ""}
+      </div>`;
+
+    const doAnim = justPlayed; justPlayed = false;
+    Field.draw(lg, doAnim, previewCode);
+  }
+
+  function renderLiveStats() {
+    const lg = Engine.db.liveGame; if (!lg) return nav("game");
+    let html = `<div class="card"><button class="btn btn-green" onclick="App.nav('game')">Back to Play Calling</button></div>`;
+    [lg.awayId, lg.homeId].forEach(tid => {
+      const t = Engine.getTeam(tid); let lines = "";
+      Engine.getPlayers(tid).forEach(p => {
+        const s = lg.gstats[p.id]; if (!s) return;
+        if (s.pa > 0) lines += `<div><b>QB ${esc(Engine.sname(p.name))}</b>: ${s.pc}/${s.pa} ${s.py}y ${s.pt}T ${s.pi}I</div>`;
+        if (s.ra > 0) lines += `<div><b>${p.pos} ${esc(Engine.sname(p.name))}</b>: ${s.ra}c ${s.ry}y ${s.rt}TD</div>`;
+        if (s.tgt > 0) lines += `<div><b>${p.pos} ${esc(Engine.sname(p.name))}</b>: ${s.rec}/${s.tgt}r ${s.cy}y ${s.ct}TD</div>`;
+      });
+      html += `<div class="card"><div class="card-title" style="margin-bottom:6px;">${t.abbr} Live Stats</div><div style="font-size:12px;line-height:1.6;">${lines || "No stats yet."}</div></div>`;
+    });
+    $("app").innerHTML = html;
+  }
+
+  function renderRoster() {
+    const db = Engine.db, ut = Engine.getTeam(db.userTeamId), ps = Engine.getPlayers(ut.id);
+    const pay = GM.teamPayroll(ut.id), space = GM.capSpace(ut.id), pct = Math.min(100, (pay / Engine.CAP) * 100);
+    const cnt = {}; ps.forEach(p => cnt[p.pos] = (cnt[p.pos] || 0) + 1);
+    const rows = ps.map(p => {
+      const role = p.depth > 1 ? `<button class="btn btn-xs btn-primary" onclick="App.promote(${p.id})">#1</button>` : `<span class="badge badge-str">STR</span>`;
+      const cut = cnt[p.pos] > Engine.MIN_POS[p.pos] ? `<button class="btn btn-xs btn-red" onclick="App.cut(${p.id})">Cut</button>` : "";
+      const inj = p.injWks > 0 ? ` <span class="badge badge-inj">${p.injWks}w</span>` : "";
+      return `<tr><td><b>${p.pos}</b></td><td>${plink(p.id, Engine.sname(p.name))} <small style="color:var(--muted)">(${p.age})</small>${inj}<br><small style="color:var(--muted)">$${p.salary}M/${p.yearsLeft}y</small></td><td class="num"><b>${Engine.calcOvr(p)}</b></td><td class="num">${role} ${cut}</td></tr>`;
+    }).join("");
+    $("app").innerHTML = `
+      <div class="card"><div class="card-hdr"><span class="card-title">Salary Cap ($${pay}M / $${Engine.CAP}M)</span><b style="color:${space<5?'#f87171':'#4ade80'}">$${space}M Free</b></div>
+        <div class="cap-bar"><div class="cap-fill" style="width:${pct}%;background:${space<5?'#dc2626':'#22c55e'}"></div></div>
+        <div style="font-size:11px;color:var(--muted);margin-top:4px;">Dead Cap: $${db.deadCap[ut.id]||0}M &bull; Roster: ${ps.length}/${Engine.MAX_ROSTER}</div></div>
+      <div class="card">
+        <div class="card-hdr"><span class="card-title">${ut.abbr} Depth Chart</span>
+          <div style="display:flex;gap:5px;"><button class="btn btn-xs btn-green" onclick="App.fa('ALL')">+ FA</button><button class="btn btn-xs btn-amber" onclick="App.trade()">Trade</button><button class="btn btn-xs btn-slate" onclick="App.coaches()">Staff</button></div>
+        </div>
+        <table class="tbl"><tr><th>POS</th><th>PLAYER / DEAL</th><th class="num">OVR</th><th class="num">ROLE</th></tr>${rows}</table>
+      </div>`;
+  }
+
+  function renderFA(posF = "ALL") {
+    faPos = posF; setChrome("roster");
+    const db = Engine.db, rcnt = Engine.getPlayers(db.userTeamId).length, space = GM.capSpace(db.userTeamId);
+    const fas = db.players.filter(p => p.teamId === null && !p.retired && (posF === "ALL" || p.pos === posF)).sort((a,b) => Engine.calcOvr(b) - Engine.calcOvr(a));
+    const flt = ["ALL","QB","RB","WR","TE","OL","DL","LB","DB","K"].map(x => `<button class="btn btn-xs ${posF===x?'btn-primary':'btn-slate'}" onclick="App.fa('${x}')">${x}</button>`).join("");
+    const rows = fas.slice(0, 28).map(p => {
+      const [g, gc] = Engine.potGrade(p.pot);
+      return `<tr><td><b>${p.pos}</b></td><td>${plink(p.id, Engine.sname(p.name))} (${p.age}) <span class="badge ${gc}">${g}</span><br><small style="color:var(--muted)">$${p.salary}M</small></td><td class="num"><b>${Engine.calcOvr(p)}</b></td><td class="num">${rcnt < Engine.MAX_ROSTER ? `<button class="btn btn-xs btn-green" onclick="App.sign(${p.id})">Sign</button>` : ""}</td></tr>`;
+    }).join("");
+    $("app").innerHTML = `<div class="card"><div class="card-hdr"><span class="card-title">Free Agency (Cap: $${space}M)</span><button class="btn btn-xs btn-slate" onclick="App.nav('roster')">Back</button></div>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">${flt}</div>
+      <table class="tbl"><tr><th>POS</th><th>PLAYER / ASK</th><th class="num">OVR</th><th></th></tr>${rows}</table></div>`;
+  }
+
+  function renderTrade() {
+    setChrome("roster");
+    const db = Engine.db, uid = db.userTeamId, others = db.teams.filter(t => t.id !== uid);
+    if (!trTid || trTid === uid) trTid = others[0].id;
+    const tBtns = others.map(t => `<button class="btn btn-xs ${trTid===t.id?'btn-primary':'btn-slate'}" onclick="App.trTeam(${t.id})">${t.abbr}</button>`).join("");
+    const myVal = trMyP.reduce((s,id)=>s+Engine.tradeValue(Engine.getPlayer(id)),0) + trMyPk.reduce((s,id)=>s+Engine.pickValue(db.picks.find(x=>x.id===id)),0);
+    const thVal = trThP.reduce((s,id)=>s+Engine.tradeValue(Engine.getPlayer(id)),0) + trThPk.reduce((s,id)=>s+Engine.pickValue(db.picks.find(x=>x.id===id)),0);
+
+    const pRow = (p, picked, fn) => `<tr><td><b>${p.pos}</b></td><td>${plink(p.id, Engine.sname(p.name))} (${Engine.calcOvr(p)} | $${p.salary}M | V:${Engine.tradeValue(p)})</td><td class="num"><button class="btn btn-xs ${picked?'btn-green':'btn-slate'}" onclick="${fn}(${p.id})">${picked?'✓':'+'}</button></td></tr>`;
+    const pkRow = (pk, picked, fn) => `<tr><td><b>PK</b></td><td>${pk.year} Rd ${pk.round} (${Engine.getTeam(pk.origId).abbr}) | V:${Engine.pickValue(pk)}</td><td class="num"><button class="btn btn-xs ${picked?'btn-amber':'btn-slate'}" onclick="${fn}(${pk.id})">${picked?'✓':'+'}</button></td></tr>`;
+
+    const myRows = Engine.getPlayers(uid).map(p => pRow(p, trMyP.includes(p.id), "App.trMyP")).join("") +
+      db.picks.filter(pk => pk.ownerId === uid && !pk.used).map(pk => pkRow(pk, trMyPk.includes(pk.id), "App.trMyPk")).join("");
+    const thRows = Engine.getPlayers(trTid).map(p => pRow(p, trThP.includes(p.id), "App.trThP")).join("") +
+      db.picks.filter(pk => pk.ownerId === trTid && !pk.used).map(pk => pkRow(pk, trThPk.includes(pk.id), "App.trThPk")).join("");
+
+    $("app").innerHTML = `
+      <div class="card"><div class="card-hdr"><span class="card-title">1. Partner (Cap: $${GM.capSpace(uid)}M)</span><button class="btn btn-xs btn-slate" onclick="App.nav('roster')">Back</button></div>
+        <div class="grid4">${tBtns}</div></div>
+      <div class="card"><div class="card-title" style="margin-bottom:6px;">2. Multi-Asset Trade Offer</div>
+        <div class="grid2" style="margin-bottom:8px;text-align:center;">
+          <div class="stat-box"><div class="stat-val">${myVal}</div><div class="stat-lbl">YOU SEND (${trMyP.length}P, ${trMyPk.length}PK)</div></div>
+          <div class="stat-box"><div class="stat-val">${thVal}</div><div class="stat-lbl">YOU GET (${trThP.length}P, ${trThPk.length}PK)</div></div>
+        </div>
+        <button class="btn btn-amber" onclick="App.execTrade()">Propose Trade</button></div>
+      <div class="card"><div class="card-title" style="margin-bottom:6px;">Your Assets</div><table class="tbl">${myRows}</table></div>
+      <div class="card"><div class="card-title" style="margin-bottom:6px;">${Engine.getTeam(trTid).abbr} Assets</div><table class="tbl">${thRows}</table></div>`;
+  }
+
+  function renderCoaches() {
+    setChrome("roster");
+    const t = Engine.getTeam(Engine.db.userTeamId), c = t.coaches, gp = t.gameplan;
+    const offBtns = GameData.COACH_SCHEMES_OFF.map(s => `<button class="btn btn-xs ${c.oc.scheme===s.name?'btn-primary':'btn-slate'}" onclick="App.hire('oc','${s.name}')">${s.name}</button>`).join("");
+    const defBtns = GameData.COACH_SCHEMES_DEF.map(s => `<button class="btn btn-xs ${c.dc.scheme===s.name?'btn-primary':'btn-slate'}" onclick="App.hire('dc','${s.name}')">${s.name}</button>`).join("");
+    $("app").innerHTML = `
+      <div class="card"><div class="card-hdr"><span class="card-title">Coaching Staff</span><button class="btn btn-xs btn-slate" onclick="App.nav('home')">Back</button></div>
+        <div style="margin-bottom:8px;"><b>HC:</b> ${esc(c.hc.name)} (${c.hc.ovr} OVR &bull; ${c.hc.scheme})</div>
+        <div style="margin-bottom:6px;"><b>OC:</b> ${esc(c.oc.name)} (${c.oc.ovr} OVR &bull; <span style="color:var(--accent)">${c.oc.scheme}</span>)</div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:10px;">${offBtns}</div>
+        <div style="margin-bottom:6px;"><b>DC:</b> ${esc(c.dc.name)} (${c.dc.ovr} OVR &bull; <span style="color:var(--accent)">${c.dc.scheme}</span>)</div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;">${defBtns}</div>
+      </div>
+      <div class="card"><div class="card-title" style="margin-bottom:8px;">Weekly Sim Gameplan</div>
+        <div style="font-size:12px;margin-bottom:4px;">Offensive Focus:</div>
+        <div class="grid3" style="margin-bottom:10px;">
+          <button class="btn btn-xs ${gp.passBias===-1?'btn-green':'btn-slate'}" style="width:100%" onclick="App.setGp(-1,${gp.defBias})">Run Heavy</button>
+          <button class="btn btn-xs ${gp.passBias===0?'btn-primary':'btn-slate'}" style="width:100%" onclick="App.setGp(0,${gp.defBias})">Balanced</button>
+          <button class="btn btn-xs ${gp.passBias===1?'btn-amber':'btn-slate'}" style="width:100%" onclick="App.setGp(1,${gp.defBias})">Pass Heavy</button>
+        </div>
+        <div style="font-size:12px;margin-bottom:4px;">Defensive Focus:</div>
+        <div class="grid3">
+          <button class="btn btn-xs ${gp.defBias===-1?'btn-red':'btn-slate'}" style="width:100%" onclick="App.setGp(${gp.passBias},-1)">Stuff Run</button>
+          <button class="btn btn-xs ${gp.defBias===0?'btn-primary':'btn-slate'}" style="width:100%" onclick="App.setGp(${gp.passBias},0)">Balanced</button>
+          <button class="btn btn-xs ${gp.defBias===1?'btn-amber':'btn-slate'}" style="width:100%" onclick="App.setGp(${gp.passBias},1)">Stop Pass</button>
+        </div>
+      </div>`;
+  }
+
+  function renderResign() {
+    setChrome("home");
+    const db = Engine.db, se = db.seasons[0], ch = Engine.getTeam(se.champId);
+    const mvp = Engine.getPlayer(se.mvpId), opoy = Engine.getPlayer(se.opoyId), dpoy = Engine.getPlayer(se.dpoyId), roy = Engine.getPlayer(se.royId);
+    const expRows = db.expiring.map(item => {
+      const p = Engine.getPlayer(item.pid);
+      return `<tr><td><b>${p.pos}</b></td><td>${plink(p.id, Engine.sname(p.name))} (${p.age})<br><small>Ask: $${item.askSal}M/${item.askYrs}y</small></td><td class="num"><b>${Engine.calcOvr(p)}</b></td>
+        <td class="num"><button class="btn btn-xs btn-green" onclick="App.resign(${p.id})">Sign</button> <button class="btn btn-xs btn-red" onclick="App.walk(${p.id})">Walk</button></td></tr>`;
+    }).join("");
+
+    $("app").innerHTML = `
+      <div class="card" style="border-top:3px solid #facc15;"><div class="card-title" style="margin-bottom:6px;">${se.season} Season Awards</div>
+        <div style="font-size:12px;line-height:1.7;">
+          <b>Gridiron Bowl:</b> ${ch.city} ${ch.name} (${se.score})<br>
+          <b>MVP:</b> ${plink(mvp.id, mvp.name)} &bull; <b>OPOY:</b> ${plink(opoy.id, opoy.name)}<br>
+          <b>DPOY:</b> ${plink(dpoy.id, dpoy.name)} &bull; <b>ROY:</b> ${plink(roy.id, roy.name)}<br>
+          <b>COTY:</b> ${esc(se.coty)}
+        </div>
+      </div>
+      <div class="card"><div class="card-hdr"><span class="card-title">Expiring Contracts (Cap: $${GM.capSpace(db.userTeamId)}M)</span></div>
+        <table class="tbl">${expRows || "<tr><td>No expiring contracts!</td></tr>"}</table>
+        <button class="btn btn-amber" style="margin-top:10px;" onclick="App.toDraft()">Proceed to ${db.season + 1} Rookie Draft</button>
+      </div>`;
+  }
+
+  function renderDraft() {
+    setChrome("home");
+    const db = Engine.db, dr = db.draft; if (!dr) return nav("home");
+    const pk = db.picks.find(x => x.id === dr.order[dr.idx]), onClock = Engine.getTeam(pk.ownerId);
+    const isUser = pk.ownerId === db.userTeamId;
+    const flt = ["ALL","QB","RB","WR","TE","OL","DL","LB","DB","K"].map(x => `<button class="btn btn-xs ${draftPos===x?'btn-primary':'btn-slate'}" onclick="App.draftFilter('${x}')">${x}</button>`).join("");
+    const rows = dr.pool.filter(p => draftPos === "ALL" || p.pos === draftPos).slice(0, 30).map(pr => {
+      const [g, gc] = Engine.potGrade(pr.pot);
+      return `<tr><td><b>${pr.pos}</b></td><td><b>${esc(pr.name)}</b> <span class="badge ${gc}">${g}</span><br><small style="color:var(--muted)">${pr.college} &bull; ${pr.forty}s</small></td>
+        <td class="num"><b>${pr.scoutLow}-${pr.scoutHigh}</b></td>
+        <td class="num">${isUser ? `<button class="btn btn-xs btn-green" onclick="App.draftPick(${pr.tempId})">Draft</button>` : ""}</td></tr>`;
+    }).join("");
+
+    $("app").innerHTML = `
+      <div class="card" style="border-top:3px solid ${onClock.col};">
+        <div class="card-hdr"><span class="card-title">${dr.year} Rookie Draft &bull; Rd ${pk.round} Pick #${dr.idx + 1}</span></div>
+        <div style="display:flex;align-items:center;gap:8px;font-size:15px;font-weight:800;margin-bottom:10px;">
+          ${GameData.helmetSvg(onClock)} <span>${onClock.city} ${onClock.name} ${isUser ? "(YOU ARE ON THE CLOCK!)" : "On The Clock"}</span>
+        </div>
+        <div class="grid2">
+          <button class="btn btn-primary" onclick="App.simToPick()">Sim to My Pick</button>
+          <button class="btn btn-slate" onclick="App.simAllDraft()">Auto-Sim Draft</button>
+        </div>
+      </div>
+      <div class="card"><div class="card-title" style="margin-bottom:6px;">Draft Board (Scouted Ranges)</div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">${flt}</div>
+        <table class="tbl"><tr><th>POS</th><th>PROSPECT</th><th class="num">SCOUT</th><th></th></tr>${rows}</table>
+      </div>`;
+  }
+
+  function renderLeague() {
+    setChrome("standings");
+    const pills = [["standings","Standings"],["bracket","Bracket"],["rankings","Rankings"],["leaders","Leaders"]].map(([k,l]) =>
+      `<button class="tab-pill ${leagueView===k?'active':''}" onclick="App.leagueTab('${k}')">${l}</button>`).join("");
+    let content = "";
+    if (leagueView === "standings") content = buildStandings();
+    else if (leagueView === "bracket") content = buildBracket();
+    else if (leagueView === "rankings") content = buildRankings();
+    else content = buildLeaders();
+    $("app").innerHTML = `<div class="tabs-row">${pills}</div>${content}`;
+  }
+
+  function buildStandings() {
+    const db = Engine.db;
+    const renderConf = (conf, title) => {
+      const seeds = new Set(Engine.getConferenceSeeds(db.season, conf).map(x => x.tid));
+      const rows = Engine.getStandings(db.season, conf).map(t => `
+        <tr style="${t.tid===db.userTeamId?'background:rgba(56,189,248,0.12);font-weight:800':''}">
+          <td>${seeds.has(t.tid)?'*':''}${tlink(t.tid, t.abbr)} <small style="color:var(--muted)">${t.div.split(" ")[1]}</small></td>
+          <td class="num">${t.w}</td><td class="num">${t.l}</td><td class="num">${t.t}</td><td class="num">${t.pf}</td><td class="num">${t.pa}</td><td class="num">${t.pf-t.pa>=0?'+':''}${t.pf-t.pa}</td>
+        </tr>`).join("");
+      return `<div class="card"><div class="card-title" style="margin-bottom:6px;">${title} (* Playoffs)</div>
+        <table class="tbl"><tr><th>TM</th><th class="num">W</th><th class="num">L</th><th class="num">T</th><th class="num">PF</th><th class="num">PA</th><th class="num">DIFF</th></tr>${rows}</table></div>`;
+    };
+    const rec = db.games.filter(g => g.season === db.season).slice(-12).reverse().map(g => {
+      const a = Engine.getTeam(g.awayId).abbr, h = Engine.getTeam(g.homeId).abbr;
+      return `<tr><td>${g.isPlayoff?g.round:`Wk ${g.week}`}</td><td>${a} ${g.awayScore} @ ${h} ${g.homeScore}</td><td class="num">${g.box ? `<button class="btn btn-xs btn-slate" onclick="App.boxscore(${g.id})">Box</button>` : ""}</td></tr>`;
+    }).join("");
+    return renderConf("AC", "American Conference") + renderConf("NC", "National Conference") +
+      `<div class="card"><div class="card-title" style="margin-bottom:6px;">Recent Games</div><table class="tbl">${rec || "<tr><td>No games yet.</td></tr>"}</table></div>`;
+  }
+
+  function buildBracket() {
+    const db = Engine.db, yr = db.season;
+    const renderRd = (wk, title) => {
+      const games = db.games.filter(g => g.season === yr && g.week === wk && g.isPlayoff);
+      const sched = db.schedule.filter(s => s.season === yr && s.week === wk && s.isPlayoff && !s.played);
+      if (!games.length && !sched.length) return "";
+      const cards = games.map(g => {
+        const a = Engine.getTeam(g.awayId), h = Engine.getTeam(g.homeId), aw = g.awayScore > g.homeScore;
+        return `<div class="bk-match"><div class="bk-row ${aw?'bk-win':''}"><span>${a.abbr} ${a.name}</span><span>${g.awayScore}</span></div>
+          <div class="bk-row ${!aw?'bk-win':''}"><span>${h.abbr} ${h.name}</span><span>${g.homeScore}</span></div>
+          <div style="text-align:right;margin-top:3px;"><button class="btn btn-xs btn-slate" onclick="App.boxscore(${g.id})">Box Score</button></div></div>`;
+      }).join("") + sched.map(s => {
+        const a = Engine.getTeam(s.awayId), h = Engine.getTeam(s.homeId);
+        return `<div class="bk-match"><div class="bk-row"><span>${a.abbr} ${a.name}</span><span>-</span></div><div class="bk-row"><span>${h.abbr} ${h.name}</span><span>-</span></div></div>`;
+      }).join("");
+      return `<div class="card bk-round"><div class="card-title" style="margin-bottom:6px;">${title}</div>${cards}</div>`;
+    };
+    const html = renderRd(20, "Gridiron Bowl") + renderRd(19, "Conference Finals") + renderRd(18, "Conference Semifinals");
+    return html || `<div class="card"><div class="card-title">Playoff Picture</div><p style="color:var(--muted);margin-top:6px;">Playoffs begin after Week 17! Top 4 teams per conference qualify (2 Div Winners + 2 Wild Cards).</p></div>`;
+  }
+
+  function buildRankings() {
+    const db = Engine.db, yr = db.season;
+    const rows = db.teams.map(t => {
+      const s = t.teamStats[yr] || Engine.emptyTeamStats(), tot = s.py + s.ry, alw = s.pya + s.rya;
+      const rz = s.rzAtt ? Math.round((s.rzTd / s.rzAtt) * 100) : 0;
+      return { t, pf: s.pf, pa: s.pa, tot, alw, rz };
+    }).sort((a,b) => b.tot - a.tot).map((x, i) => `<tr><td>${i+1}. ${tlink(x.t.tid, x.t.abbr)}</td><td class="num">${x.tot}</td><td class="num">${x.alw}</td><td class="num">${x.pf}/${x.pa}</td><td class="num">${x.rz}%</td></tr>`).join("");
+    return `<div class="card"><div class="card-title" style="margin-bottom:6px;">${yr} Team Offense &amp; Defense</div>
+      <table class="tbl"><tr><th>TEAM</th><th class="num">OFF YD</th><th class="num">DEF YD</th><th class="num">PF/PA</th><th class="num">RZ%</th></tr>${rows}</table></div>`;
+  }
+
+  function buildLeaders() {
+    const db = Engine.db, statOf = (p) => leaderScope === "season" ? p.seasons[db.season] : p.career;
+    const topList = (title, filterFn, sortKey, fmtFn) => {
+      const list = db.players.map(p => ({ p, s: statOf(p) })).filter(x => x.s && filterFn(x.p, x.s)).sort((a,b) => b.s[sortKey] - a.s[sortKey]).slice(0, 8);
+      const rows = list.map(({p, s}) => `<tr><td>${plink(p.id, Engine.sname(p.name))}${p.retired?' <small>(R)</small>':''}</td><td class="num">${fmtFn(s)}</td></tr>`).join("");
+      return `<div class="card"><div class="card-title" style="margin-bottom:6px;">${title}</div><table class="tbl">${rows || "<tr><td>No stats yet.</td></tr>"}</table></div>`;
+    };
+    return `<div class="grid2" style="margin-bottom:10px;">
+        <button class="btn ${leaderScope==='season'?'btn-primary':'btn-slate'}" onclick="App.leaders('season')">${db.season} Season</button>
+        <button class="btn ${leaderScope==='career'?'btn-primary':'btn-slate'}" onclick="App.leaders('career')">All-Time Career</button>
+      </div>` +
+      topList("Passing Yards", (p,s) => p.pos==="QB" && s.pa>0, "py", s => `${s.py}y ${s.pt}TD ${s.pi}I (${(s.py/s.pa).toFixed(1)} Y/A)`) +
+      topList("Rushing Yards", (p,s) => p.pos==="RB" && s.ra>0, "ry", s => `${s.ry}y ${s.rt}TD (${(s.ry/s.ra).toFixed(1)} YPC)`) +
+      topList("Receiving Yards", (p,s) => s.tgt>0, "cy", s => `${s.cy}y ${s.ct}TD (${s.rec} rec)`) +
+      topList("Sacks & TFL", (p,s) => s.sk>0, "sk", s => `${s.sk}sk ${s.tfl}tfl ${s.tk}tk`);
+  }
+
+  function renderBoxScore(gid) {
+    setChrome("standings");
+    const g = Engine.db.games.find(x => x.id === gid);
+    if (!g || !g.box) return nav("standings");
+    const aw = Engine.getTeam(g.awayId), hm = Engine.getTeam(g.homeId);
+    let cards = "";
+    [[aw.id, aw.abbr], [hm.id, hm.abbr]].forEach(([tid, abbr]) => {
+      const tSet = new Set(Engine.getPlayers(tid).map(x => x.id));
+      const tEnt = Object.entries(g.box).map(([pid, s]) => ({ p: Engine.getPlayer(Number(pid)), s })).filter(x => x.p && (x.p.teamId === tid || tSet.has(x.p.id)));
+      const pass = tEnt.filter(x => x.s.pa > 0).map(({p,s}) => `<tr><td>${plink(p.id, Engine.sname(p.name))}</td><td class="num">${s.pc}/${s.pa}</td><td class="num">${s.py}</td><td class="num">${s.pt}/${s.pi}</td><td class="num">${Engine.passerRating(s).toFixed(1)}</td></tr>`).join("");
+      const rush = tEnt.filter(x => x.s.ra > 0).map(({p,s}) => `<tr><td>${plink(p.id, Engine.sname(p.name))}</td><td class="num">${s.ra}</td><td class="num">${s.ry}</td><td class="num">${s.rt}</td></tr>`).join("");
+      const rec = tEnt.filter(x => x.s.tgt > 0).map(({p,s}) => `<tr><td>${plink(p.id, Engine.sname(p.name))}</td><td class="num">${s.rec}/${s.tgt}</td><td class="num">${s.cy}</td><td class="num">${s.ct}</td></tr>`).join("");
+      const def = tEnt.filter(x => x.s.tk > 0 || x.s.di > 0 || x.s.pd > 0).sort((a,b) => (b.s.sk-a.s.sk)||(b.s.di-a.s.di)||(b.s.tk-a.s.tk)).slice(0,5)
+        .map(({p,s}) => `<tr><td>${plink(p.id, Engine.sname(p.name))}</td><td class="num">${s.tk}</td><td class="num">${s.tfl}</td><td class="num">${s.sk}</td><td class="num">${s.di}/${s.pd}</td></tr>`).join("");
+      cards += `<div class="card"><div class="card-title" style="margin-bottom:6px;">${abbr} Box Score</div>
+        <table class="tbl"><tr><th>PASS</th><th class="num">C/A</th><th class="num">YDS</th><th class="num">TD/I</th><th class="num">RTG</th></tr>${pass}</table><br>
+        <table class="tbl"><tr><th>RUSH</th><th class="num">ATT</th><th class="num">YDS</th><th class="num">TD</th></tr>${rush}</table><br>
+        <table class="tbl"><tr><th>REC</th><th class="num">R/T</th><th class="num">YDS</th><th class="num">TD</th></tr>${rec}</table><br>
+        <table class="tbl"><tr><th>DEF</th><th class="num">TK</th><th class="num">TFL</th><th class="num">SK</th><th class="num">INT/PD</th></tr>${def}</table></div>`;
+    });
+    $("app").innerHTML = `<div class="scorebug"><div class="sb-row"><div class="sb-team">${GameData.helmetSvg(aw)} ${aw.abbr} ${g.awayScore}</div><div class="sb-mid">FINAL<br>${g.season} ${g.isPlayoff?g.round:'Wk '+g.week}</div><div class="sb-team">${g.homeScore} ${hm.abbr} ${GameData.helmetSvg(hm)}</div></div></div>${cards}`;
+  }
+
+  function renderTeamPage(tid) {
+    setChrome("standings");
+    const t = Engine.getTeam(tid), h = t.history;
+    const sRows = h.seasons.map(s => `<tr><td><b>${s.season}</b></td><td class="num">${s.w}-${s.l}${s.t?'-'+s.t:''}</td><td class="num">${s.pf}/${s.pa}</td><td class="num">${s.finish==='CHAMP'?'<span class="badge badge-hof">CHAMP</span>':s.finish}</td></tr>`).join("");
+    $("app").innerHTML = `
+      <div class="card" style="border-top:3px solid ${t.col};">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">${GameData.helmetSvg(t)}<div><div style="font-size:17px;font-weight:800;">${t.city} ${t.name}</div><div style="font-size:12px;color:var(--muted);">${t.div} &bull; HC: ${esc(t.coaches.hc.name)}</div></div></div>
+        <div class="grid3">
+          <div class="stat-box"><div class="stat-val">${h.w}-${h.l}</div><div class="stat-lbl">ALL-TIME</div></div>
+          <div class="stat-box"><div class="stat-val">${h.confTitles}</div><div class="stat-lbl">CONF TITLES</div></div>
+          <div class="stat-box"><div class="stat-val" style="color:#facc15">${h.titles}</div><div class="stat-lbl">BOWL RINGS</div></div>
+        </div>
+      </div>
+      <div class="card"><div class="card-title" style="margin-bottom:6px;">Season-by-Season History</div>
+        <table class="tbl"><tr><th>YR</th><th class="num">REC</th><th class="num">PF/PA</th><th class="num">FINISH</th></tr>${sRows || "<tr><td colspan='4'>No completed seasons yet.</td></tr>"}</table></div>`;
+  }
+
+  function renderHistory() {
+    setChrome("history");
+    const db = Engine.db;
+    const pills = [["champs","Champions"],["allpro","All-League"],["hof","HOF & Records"],["tx","Transactions"]].map(([k,l]) =>
+      `<button class="tab-pill ${histView===k?'active':''}" onclick="App.histTab('${k}')">${l}</button>`).join("");
+    let content = "";
+    if (histView === "champs") {
+      const chRows = db.seasons.map(se => {
+        const t = Engine.getTeam(se.champId), mvp = Engine.getPlayer(se.mvpId);
+        return `<tr><td><b>${se.season}</b></td><td>${tlink(t.id, t.abbr + " " + t.name)} (${se.score})</td><td>${plink(mvp.id, Engine.sname(mvp.name))}</td></tr>`;
+      }).join("");
+      content = `<div class="card"><div class="card-title" style="margin-bottom:6px;">Gridiron Bowl Champions &amp; MVPs</div><table class="tbl"><tr><th>YR</th><th>CHAMPION</th><th>MVP</th></tr>${chRows || "<tr><td colspan='3'>No completed seasons yet.</td></tr>"}</table></div>`;
+    } else if (histView === "allpro") {
+      const se = db.seasons[0];
+      const rows = se ? se.allLeague.map(pid => {
+        const p = Engine.getPlayer(pid);
+        return `<tr><td><b>${p.pos}</b></td><td>${plink(p.id, p.name)}</td><td class="num">${p.teamId ? Engine.getTeam(p.teamId).abbr : (p.retired?"RET":"FA")}</td></tr>`;
+      }).join("") : "<tr><td colspan='3'>Complete a season to crown All-League 1st Team.</td></tr>";
+      content = `<div class="card"><div class="card-title" style="margin-bottom:6px;">${se ? se.season + " " : ""}All-League 1st Team</div><table class="tbl">${rows}</table></div>`;
+    } else if (histView === "hof") {
+      const hofRows = db.players.filter(p => p.hof).sort((a,b) => b.draftYr - a.draftYr).map(p =>
+        `<tr><td><span class="badge badge-hof">HOF</span> <b>${p.pos}</b></td><td>${plink(p.id, p.name)}</td><td class="num">${p.draftYr}</td></tr>`).join("");
+      const rec = db.records;
+      const recHtml = [
+        rec.pass ? `<div><b>Pass:</b> ${plink(rec.pass.pid, Engine.getPlayer(rec.pass.pid).name)} (${rec.pass.yds}y, ${rec.pass.td}TD, ${rec.pass.season})</div>` : "",
+        rec.rush ? `<div><b>Rush:</b> ${plink(rec.rush.pid, Engine.getPlayer(rec.rush.pid).name)} (${rec.rush.yds}y, ${rec.rush.td}TD, ${rec.rush.season})</div>` : "",
+        rec.rec  ? `<div><b>Rec:</b> ${plink(rec.rec.pid, Engine.getPlayer(rec.rec.pid).name)} (${rec.rec.yds}y, ${rec.rec.td}TD, ${rec.rec.season})</div>` : ""
+      ].join("") || "No games played yet.";
+      content = `<div class="card"><div class="card-title" style="margin-bottom:6px;">Hall of Fame</div><table class="tbl">${hofRows || "<tr><td>No inductees yet.</td></tr>"}</table></div>
+        <div class="card"><div class="card-title" style="margin-bottom:6px;">Single-Game Records</div><div style="font-size:12px;line-height:1.7;">${recHtml}</div></div>`;
+    } else {
+      const txRows = db.transactions.slice(0, 20).map(tx => {
+        const p = Engine.getPlayer(tx.pid);
+        return `<tr><td>${tx.season} <b>${tx.type}</b></td><td>${p ? plink(p.id, Engine.sname(p.name)) : ""}<br><small style="color:var(--muted)">${esc(tx.details)}</small></td></tr>`;
+      }).join("");
+      content = `<div class="card"><div class="card-title" style="margin-bottom:6px;">Transaction Log</div><table class="tbl">${txRows}</table></div>`;
+    }
+    $("app").innerHTML = `<div class="tabs-row">${pills}</div>${content}`;
+  }
+
+  function renderPlayer(pid) {
+    setChrome("roster");
+    const p = Engine.getPlayer(pid); if (!p) return nav("home");
+    const tm = p.teamId ? Engine.getTeam(p.teamId).abbr : (p.hof ? "HALL OF FAME" : (p.retired ? "RETIRED" : "FREE AGENT"));
+    const [pg, pc] = Engine.potGrade(p.pot);
+    const meta = `${p.pos} &bull; ${tm} &bull; Age ${p.age} &bull; $${p.salary}M/${p.yearsLeft}y<br>${p.college} &bull; ${p.draftYr} (${p.draftInfo}) &bull; 40yd: ${p.forty}s`;
+    const awHtml = p.awards.length ? `<div style="margin-top:6px;font-size:11px;color:#facc15;font-weight:700;">Awards: ${p.awards.join(" • ")}</div>` : "";
+
+    const sRows = Object.entries(p.seasons).sort((a,b) => Number(a[0]) - Number(b[0])).map(([yr, s]) => {
+      if (p.pos === "QB") return `<tr><td>${yr}</td><td class="num">${s.gp}</td><td class="num">${s.py}</td><td class="num">${s.pt}</td><td class="num">${s.pi}</td></tr>`;
+      if (["RB","WR","TE"].includes(p.pos)) return `<tr><td>${yr}</td><td class="num">${s.gp}</td><td class="num">${s.ry}</td><td class="num">${s.rec}</td><td class="num">${s.ry+s.cy}</td><td class="num">${s.rt+s.ct}</td></tr>`;
+      return `<tr><td>${yr}</td><td class="num">${s.gp}</td><td class="num">${s.tk}</td><td class="num">${s.tfl}</td><td class="num">${s.sk}</td><td class="num">${s.di}/${s.pd}</td></tr>`;
+    }).join("");
+    const sHdr = p.pos === "QB" ? "<tr><th>YR</th><th class='num'>GP</th><th class='num'>YDS</th><th class='num'>TD</th><th class='num'>INT</th></tr>"
+      : (["RB","WR","TE"].includes(p.pos) ? "<tr><th>YR</th><th class='num'>GP</th><th class='num'>RUSH</th><th class='num'>REC</th><th class='num'>YDS</th><th class='num'>TD</th></tr>"
+      : "<tr><th>YR</th><th class='num'>GP</th><th class='num'>TK</th><th class='num'>TFL</th><th class='num'>SK</th><th class='num'>I/PD</th></tr>");
+
+    const attrs = [["Speed","spd"],["Awareness","awr"],["Throw Pow","thp"],["Throw Acc","tha"],["Elusive","elu"],["Route Run","rte"],["Catching","cat"],["Run Blk","rbk"],["Pass Blk","pbk"],["Pass Rush","prs"],["Run Def","rdf"],["Tackling","tkl"],["Coverage","cov"]];
+    const bars = attrs.map(([lbl, k]) => {
+      const v = p.attrs[k], col = v >= 85 ? "#22c55e" : (v >= 70 ? "#3b82f6" : "#64748b");
+      return `<div class="bar-row"><div class="bar-lbl"><span>${lbl}</span><b>${v}</b></div><div class="bar-wrap"><div class="bar-fill" style="width:${v}%;background:${col}"></div></div></div>`;
+    }).join("");
+
+    $("app").innerHTML = `
+      <div class="card"><div style="display:flex;justify-content:space-between;align-items:center;">
+        <div><div style="font-size:18px;font-weight:800;">${esc(p.name)} <span class="badge ${pc}">Pot ${pg}</span></div><div style="font-size:11px;color:var(--muted);">${meta}</div></div>
+        <div style="font-size:24px;font-weight:900;color:var(--accent);">${Engine.calcOvr(p)}</div>
+      </div>${awHtml}</div>
+      <div class="card"><div class="card-title" style="margin-bottom:6px;">Career Stats</div><table class="tbl">${sHdr}${sRows || "<tr><td colspan='5'>No stats yet.</td></tr>"}</table></div>
+      <div class="card"><div class="card-title" style="margin-bottom:8px;">Ratings</div><div class="grid2">${bars}</div></div>`;
+  }
+
+  return {
+    init() { Engine.load(); Engine.db ? nav("home") : renderSetup(); },
+    nav,
+    pickTeam(id) { Engine.createLeague(id); nav("home"); },
+    startGame() { Engine.startLiveGame(); nav("game"); },
+    togglePreview() { previewMode = !previewMode; previewCode = null; renderGame(); },
+    tapPlay(code) {
+      const db = Engine.db, lg = db.liveGame, uidx = lg.awayId === db.userTeamId ? 0 : 1;
+      if (previewMode && lg.poss === uidx) { previewCode = code; renderGame(); }
+      else App.callPlay("play", code);
+    },
+    callPlay(act, code) {
+      previewCode = null; if (act === "play") justPlayed = true;
+      const res = Engine.playLive(act, code); if (!res) return;
+      if (res.finished) { if (act === "sim_rest") renderBoxScore(res.gid); else { postGame = res; renderGame(); } }
+      else renderGame();
+    },
+    timeout() { Engine.callTimeout(); renderGame(); },
+    hurry() { Engine.toggleHurry(); renderGame(); },
+    liveStats: renderLiveStats,
+    simWeek() { Engine.simWeek(); nav("home"); toast("Week simulated!"); },
+    simSeason() { Engine.simSeason(); Engine.db.phase === "RESIGN" ? renderResign() : nav("standings"); toast("Season complete!"); },
+    resignScreen: renderResign,
+    resign(pid) { const r = GM.resignExpiring(pid); toast(r.msg); renderResign(); },
+    walk(pid) { GM.walkExpiring(pid); toast("Released to Free Agency."); renderResign(); },
+    toDraft() { GM.proceedToDraft(); renderDraft(); },
+    draftScreen: renderDraft,
+    draftFilter(p) { draftPos = p; renderDraft(); },
+    draftPick(tempId) { const idx = Engine.db.draft.pool.findIndex(x => x.tempId === tempId); if (idx !== -1) { GM.draftPick(idx); Engine.db.phase === "DRAFT" ? renderDraft() : nav("home"); } },
+    simToPick() { GM.simToUserPick(); Engine.db.phase === "DRAFT" ? renderDraft() : (toast("Draft Complete!"), nav("home")); },
+    simAllDraft() { GM.simEntireDraft(); toast("Draft Complete!"); nav("home"); },
+    promote(pid) { GM.promotePlayer(pid); renderRoster(); toast("Starter updated!"); },
+    cut(pid) { const r = GM.cutPlayer(pid); toast(r.msg); renderRoster(); },
+    fa: renderFA,
+    sign(pid) { const r = GM.signFA(pid); toast(r.msg); if (r.ok) renderRoster(); else renderFA(faPos); },
+    trade: renderTrade,
+    trTeam(tid) { trTid = tid; trThP = []; trThPk = []; renderTrade(); },
+    trMyP(id)  { trMyP  = trMyP.includes(id)  ? trMyP.filter(x=>x!==id)  : [...trMyP, id];  renderTrade(); },
+    trMyPk(id) { trMyPk = trMyPk.includes(id) ? trMyPk.filter(x=>x!==id) : [...trMyPk, id]; renderTrade(); },
+    trThP(id)  { trThP  = trThP.includes(id)  ? trThP.filter(x=>x!==id)  : [...trThP, id];  renderTrade(); },
+    trThPk(id) { trThPk = trThPk.includes(id) ? trThPk.filter(x=>x!==id) : [...trThPk, id]; renderTrade(); },
+    execTrade() { const r = GM.proposeTrade(trMyP, trMyPk, trThP, trThPk, trTid); toast(r.msg); if (r.ok) { trMyP=[]; trMyPk=[]; trThP=[]; trThPk=[]; } renderTrade(); },
+    coaches: renderCoaches,
+    hire(role, sch) { GM.hireCoach(role, sch); toast(`Hired ${sch} coordinator!`); renderCoaches(); },
+    setGp(p, d) { GM.setGameplan(p, d); toast("Gameplan updated!"); renderCoaches(); },
+    leagueTab(v) { leagueView = v; renderLeague(); },
+    leaders(sc) { leaderScope = sc; leagueView = "leaders"; renderLeague(); },
+    boxscore: renderBoxScore,
+    team: renderTeamPage,
+    histTab(v) { histView = v; renderHistory(); },
+    player: renderPlayer,
+    reset() { if (confirm("Start a brand new 16-team franchise?")) { Engine.resetLeague(); renderSetup(); } }
+  };
+})();
+
+window.addEventListener("DOMContentLoaded", () => App.init());
+
+// === END OF app.js ===
