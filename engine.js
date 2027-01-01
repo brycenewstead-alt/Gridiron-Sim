@@ -154,7 +154,6 @@ const Engine = (() => {
     };
     db.teams.forEach(t => {
       db.deadCap[t.id] = 0;
-      db.teamStats[2027] = null; // per-team below
       t.teamStats[2027] = emptyTeamStats();
       TEMPLATE.forEach(([pos, cnt]) => {
         for (let i = 0; i < cnt; i++) {
